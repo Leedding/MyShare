@@ -959,17 +959,11 @@ struct TransferWindow: View {
                 header
                 sendCard
                 history
-                HStack(spacing: 8) {
-                    Button(action: model.openFolder) {
-                        Label(model.displayFolderPath, systemImage: "folder")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .buttonStyle(.plain)
+                HStack {
                     Spacer()
-                    Button("打开接收目录", action: model.openFolder).controlSize(.regular)
+                    Button("打开接收目录", action: model.openFolder)
+                        .controlSize(.regular)
+                        .help(model.displayFolderPath)
                 }
             }
             .padding(.horizontal, 20)
