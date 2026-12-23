@@ -621,6 +621,92 @@ public final class MainActivity extends Activity {
         input.requestFocus();
     }
 
+    private void showConfirmDialog(int iconRes,String titleText,String messageText,String confirmText,boolean destructive,Runnable onConfirm) {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        int accent=destructive?cDanger:cBlue;
+
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        sheet.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        FrameLayout iconBox=new FrameLayout(this);
+        iconBox.setBackground(round((accent & 0x00ffffff) | (dark?0x30000000:0x1a000000),10));
+        ImageView icon=new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setImageTintList(ColorStateList.valueOf(accent));
+        iconBox.addView(icon,new FrameLayout.LayoutParams(dp(19),dp(19),Gravity.CENTER));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(36),dp(36));
+        iconLp.rightMargin=dp(11);
+        header.addView(iconBox,iconLp);
+
+        TextView title=new TextView(this);
+        title.setText(titleText);
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        TextView body=new TextView(this);
+        body.setText(messageText);
+        body.setTextSize(14.5f);
+        body.setTextColor(cMuted);
+        body.setLineSpacing(dp(4),1f);
+        LinearLayout.LayoutParams bodyLp=new LinearLayout.LayoutParams(-1,-2);
+        bodyLp.topMargin=dp(12);
+        sheet.addView(body,bodyLp);
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(18);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",dialog::dismiss);
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button okBtn=new Button(this);
+        okBtn.setText(confirmText);
+        okBtn.setAllCaps(false);
+        okBtn.setTextSize(15);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setStateListAnimator(null);
+        okBtn.setBackground(ripple(accent,12,0));
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setOnClickListener(v->{
+            dialog.dismiss();
+            onConfirm.run();
+        });
+        LinearLayout.LayoutParams okLp=new LinearLayout.LayoutParams(0,dp(46),1.25f);
+        okLp.leftMargin=dp(6);
+        actions.addView(okBtn,okLp);
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.90f),dp(390));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
     private void changeAddress() {
         EditText input=new EditText(this);
         input.setText(Peer.ip(this));
@@ -980,12 +1066,14 @@ public final class MainActivity extends Activity {
             clearBtn.setTextColor(cMuted);
             clearBtn.setPadding(dp(8),dp(4),dp(2),dp(4));
             clearBtn.setVisibility(View.GONE);
-            clearBtn.setOnClickListener(v->new AlertDialog.Builder(this)
-                .setTitle("清空传输动态？")
-                .setMessage("仅清除当前列表记录，不会删除手机上已保存的文件。")
-                .setPositiveButton("确认清空",(d,n)->LinkService.clearHistory())
-                .setNegativeButton("取消",null)
-                .show());
+            clearBtn.setOnClickListener(v->showConfirmDialog(
+                R.drawable.ic_action_clear,
+                "清空传输动态？",
+                "仅清除当前列表记录，不会删除手机上已保存的文件。",
+                "确认清空",
+                true,
+                LinkService::clearHistory
+            ));
             logHeader.addView(clearBtn);
 
             outgoing=new ProgressRow(log,cBlue,LinkService::cancelSending);
@@ -1002,13 +1090,18 @@ public final class MainActivity extends Activity {
             TextView remove=label(root,"解除配对",14.5f,cDanger,true,20);
             remove.setGravity(Gravity.CENTER);
             remove.setPadding(0,dp(6),0,dp(6));
-            remove.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("解除配对？")
-                .setMessage("当前传输将中断。重新配对前，请在 Mac 端也解除配对。")
-                .setPositiveButton("解除",(d,n)->{
+            remove.setOnClickListener(v->showConfirmDialog(
+                R.drawable.ic_file_link,
+                "解除配对？",
+                "当前传输将中断。重新配对前，请在 Mac 端也解除配对。",
+                "确认解除",
+                true,
+                ()->{
                     stopService(new Intent(this,LinkService.class));
                     Peer.prefs(this).edit().clear().apply();
                     LinkService.clearHistory(); pending.clear(); pendingText=null; toggle=null; draw(); syncState();
-                }).setNegativeButton("取消",null).show());
+                }
+            ));
         }
         setContentView(scroll);
         syncState();
