@@ -31,13 +31,21 @@ final class Downloads implements Wire.Sink {
 
     private final ContentResolver resolver;
     private Uri uri;
+    private String mimeType="application/octet-stream";
+
     Downloads(ContentResolver resolver) { this.resolver=resolver; }
+
+    Uri savedUri() { return uri; }
+    String savedMime() { return mimeType; }
+
     public OutputStream open(String name) throws IOException {
-        String ext=name.substring(name.lastIndexOf('.')+1).toLowerCase(Locale.ROOT);
-        String mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        int dot=name.lastIndexOf('.');
+        String ext=(dot>0 && dot<name.length()-1)?name.substring(dot+1).toLowerCase(Locale.ROOT):"";
+        String mime=ext.isEmpty()?null:MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        mimeType=mime==null?"application/octet-stream":mime;
         ContentValues v=new ContentValues();
         v.put(DISPLAY_NAME,name);
-        v.put(MIME_TYPE,mime==null?"application/octet-stream":mime);
+        v.put(MIME_TYPE,mimeType);
         v.put(RELATIVE_PATH,DIRECTORY+"/");
         v.put(IS_PENDING,1);
         uri=resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),v);

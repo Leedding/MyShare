@@ -7,7 +7,9 @@ enum Wire {
     static let pair: UInt8 = 1, watch: UInt8 = 2, upload: UInt8 = 3
     static let file: UInt8 = 4, ping: UInt8 = 5, ok: UInt8 = 6, denied: UInt8 = 7, error: UInt8 = 8
     static let watchBatch: UInt8 = 9, uploadBatch: UInt8 = 10
+    static let watchV2: UInt8 = 11, uploadText: UInt8 = 12, text: UInt8 = 13
     static let block = 65536
+    static let maxTextBytes = 1_048_576
 
     // Java DataOutputStream.writeUTF uses modified UTF-8 over UTF-16 code units.
     // Supplementary characters such as emoji occupy two 3-byte sequences.
@@ -113,6 +115,22 @@ final class Channel {
     func string() throws -> String {
         let n: UInt16 = try readNumber()
         return try Wire.decode(read(Int(n)))
+    }
+    func sendTextFrame(_ text: String) throws {
+        let payload = Data(text.utf8)
+        guard !payload.isEmpty else { throw ShareError("发送内容不能为空") }
+        guard payload.count <= Wire.maxTextBytes else { throw ShareError("文本内容超过 1 MB 上限") }
+        var frame = Data([Wire.text])
+        frame.put(UInt32(payload.count))
+        frame += payload
+        try send(frame)
+    }
+    func readTextPayload() throws -> String {
+        let length: UInt32 = try readNumber()
+        guard length > 0, Int(length) <= Wire.maxTextBytes else { throw ShareError("文本长度异常") }
+        let payload = try read(Int(length))
+        guard let text = String(data: payload, encoding: .utf8) else { throw ShareError("文本编码无效") }
+        return text
     }
 }
 
