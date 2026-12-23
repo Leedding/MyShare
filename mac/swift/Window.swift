@@ -274,6 +274,68 @@ final class Model: ObservableObject, HostEvents {
         }
     }
 
+    func sendSharedText(_ text: String) {
+        guard let host else { event("服务尚未启动，请稍后重试", file: nil); return }
+        do {
+            try host.sendText(text)
+        } catch {
+            event(error.localizedDescription, file: nil)
+        }
+    }
+
+    func handleHandoff(_ url: URL) {
+        guard url.scheme == "myshare", url.host == "handoff",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let path = components.queryItems?.first(where: { $0.name == "payload" })?.value else {
+            return
+        }
+        let payloadURL = URL(fileURLWithPath: path).standardizedFileURL
+        let allowedPrefix = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/cn.myshare.mac.ShareExtension/Data/tmp").path
+        let tempPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let validDir = payloadURL.path.hasPrefix(allowedPrefix + "/") || payloadURL.path.hasPrefix(tempPrefix + "/")
+        guard validDir,
+              payloadURL.lastPathComponent.hasPrefix("myshare-handoff-"),
+              payloadURL.pathExtension == "json" else {
+            event("已忽略无效的共享请求", file: nil)
+            return
+        }
+        struct HandoffPayload: Decodable {
+            let files: [String]
+            let texts: [String]
+        }
+        let payload: HandoffPayload
+        do {
+            let data = try Data(contentsOf: payloadURL)
+            payload = try JSONDecoder().decode(HandoffPayload.self, from: data)
+            try? FileManager.default.removeItem(at: payloadURL)
+        } catch {
+            event("无法读取共享内容", file: nil)
+            return
+        }
+        let fileURLs = payload.files.map { URL(fileURLWithPath: $0) }
+        let combinedText = payload.texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func deliver(attempt: Int) {
+            refresh()
+            if host != nil && status.online {
+                if !fileURLs.isEmpty { send(fileURLs) }
+                if !combinedText.isEmpty { sendSharedText(combinedText) }
+                return
+            }
+            if attempt < 10 {
+                if attempt == 0 { showToast("正在等待手机连接…") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    deliver(attempt: attempt + 1)
+                }
+            } else {
+                if !fileURLs.isEmpty { failedFiles = fileURLs }
+                event("手机未在线，请在手机上开启接收后再重试", file: nil)
+            }
+        }
+        deliver(attempt: 0)
+    }
+
     func copyToPasteboard(_ text: String, feedback: String = "已复制到剪贴板") {
         let pb = NSPasteboard.general
         pb.clearContents()

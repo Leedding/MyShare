@@ -27,7 +27,7 @@
 | 方向 | 操作 | 默认保存目录 |
 | --- | --- | --- |
 | Android → Mac | 在相册或文件管理器选中一个或多个文件，点“分享” → “MyShare”，也可从应用内选文件 | `~/Downloads/MyShare/` |
-| Mac → Android | 手机显示在线时，拖文件到 Mac 窗口，或点击“选择文件发到手机”。运行时也可将文件拖到程序坞图标 | `/storage/emulated/0/Download/MyShare/` |
+| Mac → Android | 手机显示在线时，拖文件到 Mac 窗口，或点击“选择文件发到手机”。也可拖到程序坞/菜单栏图标，或在访达/浏览器中“右键 → 共享… → MyShare” | `/storage/emulated/0/Download/MyShare/` |
 
 Mac 实际使用当前用户的下载目录。Android 使用主共享存储的 Download/MyShare，表中是机主用户的典型完整路径。双向传输会等待对方写入完成的回执。文件夹请先打包。接收程序不会自动打开文件。
 
@@ -64,6 +64,7 @@ Mac 客户端运行时无需 Java。使用 Xcode 命令行工具编译 Swift 客
 | `./test.sh` | 通过本机 127.0.0.1 的独立端口 45849 测试 Swift 服务端和 Java 手机协议，不占用正式服务端口 |
 | `./test-preview.sh` | 使用独立测试窗口和临时文件检查传输动态、原生浮窗、切换、Esc 关闭及缺失文件处理 |
 | `mac/swift/` | Swift 窗口、程序坞和菜单栏、Quick Look、网络服务与凭据兼容 |
+| `mac/share/` | macOS 共享扩展（`ShareExtension.appex`），支持访达/应用内“右键 → 共享… → MyShare” |
 | `mac/Resources/` | 图标和应用属性文件 |
 | `android/app/src/main/` | 系统分享入口、配对界面、前台服务、MediaStore 写入 |
 | `shared/cn/myshare/core/Wire.java` | Android 实际使用的协议实现，也是兼容测试的客户端 |

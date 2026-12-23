@@ -76,7 +76,10 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         DispatchQueue.main.async {
             self.model.show()
-            self.model.send(urls)
+            let handoffs = urls.filter { $0.scheme == "myshare" }
+            let files = urls.filter(\.isFileURL)
+            for item in handoffs { self.model.handleHandoff(item) }
+            if !files.isEmpty { self.model.send(files) }
         }
     }
 
