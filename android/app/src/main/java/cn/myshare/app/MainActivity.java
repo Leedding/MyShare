@@ -3,11 +3,15 @@ package cn.myshare.app;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
+import android.text.TextUtils;
 import android.view.*;
 import android.widget.*;
 import cn.myshare.core.Wire;
@@ -16,10 +20,13 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
-    private static final int INK=0xff14264a, BLUE=0xff1849c6, MUTED=0xff516583, BG=0xfff2f5fc;
-    private final Handler handler=new Handler(Looper.getMainLooper());
+    private boolean dark;
+    private int cBg,cCard,cBorder,cInk,cMuted,cBlue,cSecondaryBg,cRipple,cDanger,cGreen,cOrange,cTeal,cInputBg;
+
     private final ArrayList<Uri> pending=new ArrayList<>();
-    private TextView headline,hint,activity,status,change;
+    private String pendingText;
+    private TextView headline,hint,activity,status,change,badgeDot,badgeText,clearBtn;
+    private LinearLayout badgeBox,historyList;
     private ProgressRow outgoing,incoming;
     private EditText address;
     private Button toggle,link;
@@ -27,72 +34,276 @@ public final class MainActivity extends Activity {
     private volatile CompletableFuture<Boolean> choice;
     private volatile boolean destroyed;
     private boolean busy;
-    private final Runnable tick=new Runnable() {
-        public void run() {
-            if(Peer.paired(MainActivity.this) && toggle!=null) {
-                boolean on=LinkService.active, ready=LinkService.online;
-                headline.setText(ready?"Mac 已连接":on?"正在连接 Mac":"接收已暂停");
-                hint.setText(ready?"已配对  ·  "+Peer.ip(MainActivity.this):
-                    on?"请保持 Mac 端运行，并接入同一局域网":"开启接收后，Mac 可直接发送文件");
-                toggle.setText(on?"暂停接收":"开启接收");
-                change.setVisibility(ready?View.GONE:View.VISIBLE);
-                TransferState sent=LinkService.sending,received=LinkService.receiving;
-                outgoing.render(sent);
-                incoming.render(received);
-                activity.setVisibility(sent==null && received==null?View.VISIBLE:View.GONE);
-                activity.setText(LinkService.last.isEmpty()?"暂无传输记录":LinkService.last);
-            }
-            handler.postDelayed(this,150);
+    private long lastHistoryHeadId=-1;
+    private int lastHistorySize=-1;
+
+    private void loadPalette() {
+        int mode=getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        dark=(mode==Configuration.UI_MODE_NIGHT_YES);
+        if(dark) {
+            cBg=0xff0f1420;
+            cCard=0xff182032;
+            cBorder=0x22ffffff;
+            cInk=0xffedf3ff;
+            cMuted=0xff96a8c6;
+            cBlue=0xff4c82f7;
+            cSecondaryBg=0xff223150;
+            cRipple=0x33ffffff;
+            cDanger=0xfff26b6b;
+            cGreen=0xff34d399;
+            cOrange=0xfffbbf24;
+            cTeal=0xff2dd4bf;
+            cInputBg=0xff111827;
+        } else {
+            cBg=0xfff2f5fc;
+            cCard=0xffffffff;
+            cBorder=0x161849c6;
+            cInk=0xff14264a;
+            cMuted=0xff516583;
+            cBlue=0xff1849c6;
+            cSecondaryBg=0xffe7eeff;
+            cRipple=0x221849c6;
+            cDanger=0xffc62828;
+            cGreen=0xff16a34a;
+            cOrange=0xffd97706;
+            cTeal=0xff007f76;
+            cInputBg=0xfff7f9ff;
         }
-    };
+    }
+
+    private void syncState() {
+        if(destroyed) return;
+        boolean paired=Peer.paired(this);
+        if(badgeBox!=null) {
+            boolean on=LinkService.active, ready=LinkService.online;
+            int dotColor=!paired?cMuted:(ready?cGreen:(on?cOrange:cMuted));
+            String text=!paired?"未配对":(ready?"已连接":(on?"连接中":"已暂停"));
+            badgeDot.setBackground(round(dotColor,6));
+            badgeText.setText(text);
+            badgeText.setTextColor(dotColor);
+            badgeBox.setBackground(round((dotColor & 0x00ffffff) | (dark?0x26000000:0x18000000),14));
+        }
+        if(paired && toggle!=null) {
+            boolean on=LinkService.active, ready=LinkService.online;
+            headline.setText(ready?"Mac 已连接":on?"正在连接 Mac":"接收已暂停");
+            hint.setText(ready?"已配对  ·  "+Peer.ip(this):
+                on?"请保持 Mac 端运行，并接入同一局域网":"开启接收后，Mac 可直接发送文件与文本");
+            toggle.setText(on?"暂停接收":"开启接收");
+            change.setVisibility(ready?View.GONE:View.VISIBLE);
+            TransferState sent=LinkService.sending,received=LinkService.receiving;
+            outgoing.render(sent);
+            incoming.render(received);
+            renderHistory(sent!=null || received!=null);
+        }
+    }
+
+    private void renderHistory(boolean transferring) {
+        if(historyList==null || activity==null) return;
+        List<LinkService.HistoryItem> items=LinkService.historySnapshot();
+        long headId=items.isEmpty()?-1:items.get(0).id;
+        boolean empty=items.isEmpty();
+        if(clearBtn!=null) clearBtn.setVisibility(empty?View.GONE:View.VISIBLE);
+        if(empty) {
+            historyList.setVisibility(View.GONE);
+            activity.setVisibility(transferring?View.GONE:View.VISIBLE);
+            activity.setText(LinkService.last.isEmpty()?"暂无传输记录":LinkService.last);
+            lastHistoryHeadId=-1;
+            lastHistorySize=0;
+            return;
+        }
+        activity.setVisibility(View.GONE);
+        historyList.setVisibility(View.VISIBLE);
+        if(headId==lastHistoryHeadId && items.size()==lastHistorySize) return;
+        lastHistoryHeadId=headId;
+        lastHistorySize=items.size();
+        historyList.removeAllViews();
+        int limit=Math.min(items.size(),15);
+        for(int i=0;i<limit;i++) {
+            LinkService.HistoryItem item=items.get(i);
+            historyList.addView(buildHistoryRow(item));
+        }
+    }
+
+    private View buildHistoryRow(LinkService.HistoryItem item) {
+        LinearLayout row=new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10),dp(10),dp(10),dp(10));
+        row.setBackground(ripple(dark?0xff1e2940:0xfff7f9ff,12,0));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
+        lp.topMargin=dp(8);
+        row.setLayoutParams(lp);
+
+        TextView icon=new TextView(this);
+        String badge=item.isText?(item.sending?"↑文":"↓文"):(item.sending?"↑":"↓");
+        int accent=item.sending?cBlue:cTeal;
+        icon.setText(badge);
+        icon.setTextSize(12);
+        icon.setTypeface(Typeface.DEFAULT_BOLD);
+        icon.setTextColor(accent);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(round((accent & 0x00ffffff) | (dark?0x2b000000:0x1a000000),8));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(34),dp(34));
+        iconLp.rightMargin=dp(10);
+        row.addView(icon,iconLp);
+
+        LinearLayout center=new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams centerLp=new LinearLayout.LayoutParams(0,-2,1f);
+        row.addView(center,centerLp);
+
+        TextView title=new TextView(this);
+        title.setText(item.title);
+        title.setTextSize(14);
+        title.setTextColor(cInk);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        center.addView(title);
+
+        TextView sub=new TextView(this);
+        String actionHint=item.isText?"点击复制":(item.uri!=null?"点击打开 · 长按分享":"已发送");
+        sub.setText(item.time+"  ·  "+item.meta+"  ·  "+actionHint);
+        sub.setTextSize(12);
+        sub.setTextColor(cMuted);
+        sub.setMaxLines(1);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        center.addView(sub);
+
+        row.setOnClickListener(v->{
+            if(item.isText && item.textContent!=null) {
+                ClipboardManager cm=getSystemService(ClipboardManager.class);
+                if(cm!=null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("MyShare",item.textContent));
+                    toast("已复制文本到剪贴板");
+                }
+            } else if(item.uri!=null) {
+                openSavedFile(item);
+            } else {
+                toast("已发送："+item.title);
+            }
+        });
+        if(item.uri!=null) {
+            row.setOnLongClickListener(v->{
+                shareSavedFile(item);
+                return true;
+            });
+        }
+        return row;
+    }
+
+    private void openSavedFile(LinkService.HistoryItem item) {
+        Intent view=new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(item.uri,item.mimeType==null?"*/*":item.mimeType)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(view); }
+        catch(ActivityNotFoundException | SecurityException e) { toast("没有找到可打开此文件的应用"); }
+    }
+
+    private void shareSavedFile(LinkService.HistoryItem item) {
+        Intent share=new Intent(Intent.ACTION_SEND)
+                .setType(item.mimeType==null?"*/*":item.mimeType)
+                .putExtra(Intent.EXTRA_STREAM,item.uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(Intent.createChooser(share,"转发文件")); }
+        catch(ActivityNotFoundException | SecurityException e) { toast("无法分享该文件"); }
+    }
+
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        loadPalette();
+        configureSystemBars();
         if(saved!=null) {
             ArrayList<Uri> cached=saved.getParcelableArrayList("pending");
             if(cached!=null) pending.addAll(cached);
-        } else if((getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)==0) collect(getIntent(),false);
+            pendingText=saved.getString("pendingText");
+        } else if((getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)==0) {
+            collect(getIntent(),false);
+        }
         draw();
         if(Peer.paired(this)) {
-            if(!pending.isEmpty() || (!LinkService.active && Peer.prefs(this).getBoolean("enabled",true))) start();
+            if(!pending.isEmpty() || pendingText!=null || (!LinkService.active && Peer.prefs(this).getBoolean("enabled",true))) start();
         }
     }
-    protected void onSaveInstanceState(Bundle b) { b.putParcelableArrayList("pending",pending); super.onSaveInstanceState(b); }
-    protected void onStart() { super.onStart(); tick.run(); }
-    protected void onStop() { handler.removeCallbacks(tick); super.onStop(); }
+
+    private void configureSystemBars() {
+        Window w=getWindow();
+        w.setStatusBarColor(cBg);
+        w.setNavigationBarColor(cBg);
+        if(Build.VERSION.SDK_INT>=30) {
+            WindowInsetsController c=w.getInsetsController();
+            if(c!=null) {
+                int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                c.setSystemBarsAppearance(dark?0:mask,mask);
+            }
+        } else {
+            int flags=dark?0:(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            w.getDecorView().setSystemUiVisibility(flags);
+        }
+    }
+
+    protected void onSaveInstanceState(Bundle b) {
+        b.putParcelableArrayList("pending",pending);
+        b.putString("pendingText",pendingText);
+        super.onSaveInstanceState(b);
+    }
+
+    protected void onStart() {
+        super.onStart();
+        LinkService.setListener(this::syncState);
+        syncState();
+    }
+
+    protected void onStop() {
+        LinkService.setListener(null);
+        super.onStop();
+    }
+
     protected void onDestroy() {
         destroyed=true;
+        LinkService.setListener(null);
         if(choice!=null) choice.complete(false);
         if(verification!=null) verification.dismiss();
         super.onDestroy();
     }
+
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         collect(intent,false);
-        if(!pending.isEmpty() && Peer.paired(this)) start();
+        if((!pending.isEmpty() || pendingText!=null) && Peer.paired(this)) start();
     }
-    private void toast(String msg) { Toast.makeText(this,msg,Toast.LENGTH_LONG).show(); }
+
+    private void toast(String msg) { Toast.makeText(this,msg,Toast.LENGTH_SHORT).show(); }
+
     private void collect(Intent i,boolean picked) {
         LinkedHashSet<Uri> uris=new LinkedHashSet<>();
         try {
             if(Intent.ACTION_SEND.equals(i.getAction())) {
                 Uri u=i.getParcelableExtra(Intent.EXTRA_STREAM);
                 if(u!=null) uris.add(u);
+                else {
+                    CharSequence text=i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                    if(text!=null && !text.toString().trim().isEmpty()) {
+                        pendingText=text.toString();
+                        return;
+                    }
+                }
             } else if(Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) {
                 ArrayList<Uri> list=i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
                 if(list!=null) uris.addAll(list);
             } else if(!picked) return;
             ClipData clip=i.getClipData();
-            if(clip!=null) for(int j=0;j<clip.getItemCount();j++) uris.add(clip.getItemAt(j).getUri());
+            if(clip!=null) for(int j=0;j<clip.getItemCount();j++) {
+                Uri u=clip.getItemAt(j).getUri();
+                if(u!=null) uris.add(u);
+            }
             if(i.getData()!=null && (picked || uris.isEmpty())) uris.add(i.getData());
             int n=pending.size();
             for(Uri u:uris) if(u!=null && "content".equals(u.getScheme())) pending.add(u);
-            if(n==pending.size()) toast("请选择文件、照片或视频");
-        } catch(RuntimeException e) { toast("无法读取分享内容，请重新选择文件"); }
+            if(n==pending.size()) toast("请选择文件、照片、视频或文本");
+        } catch(RuntimeException e) { toast("无法读取分享内容，请重新选择"); }
     }
+
     private void start() {
         Intent service=new Intent(this,LinkService.class);
         if(!pending.isEmpty()) {
@@ -101,10 +312,14 @@ public final class MainActivity extends Activity {
             service.setClipData(clip);
             service.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         }
+        if(pendingText!=null && !pendingText.trim().isEmpty()) {
+            service.putExtra(LinkService.EXTRA_SEND_TEXT,pendingText);
+        }
         try {
             startForegroundService(service);
             Peer.prefs(this).edit().putBoolean("enabled",true).apply();
             pending.clear();
+            pendingText=null;
             if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
                     && !Peer.prefs(this).getBoolean("asked",false)) {
                 Peer.prefs(this).edit().putBoolean("asked",true).apply();
@@ -112,6 +327,38 @@ public final class MainActivity extends Activity {
             }
         } catch(RuntimeException e) { toast("无法启动传输，请重新打开应用或选择文件"); }
     }
+
+    private void sendClipboard() {
+        ClipboardManager cm=getSystemService(ClipboardManager.class);
+        if(cm==null || !cm.hasPrimaryClip()) { toast("剪贴板里暂无文本"); return; }
+        ClipData clip=cm.getPrimaryClip();
+        if(clip==null || clip.getItemCount()==0) { toast("剪贴板里暂无文本"); return; }
+        CharSequence cs=clip.getItemAt(0).coerceToText(this);
+        String text=cs==null?"":cs.toString();
+        if(text.trim().isEmpty()) { toast("剪贴板里暂无文本"); return; }
+        pendingText=text;
+        start();
+        toast("正在发送剪贴板文本…");
+    }
+
+    private void openTextDialog() {
+        EditText input=new EditText(this);
+        input.setHint("输入或粘贴要发送到 Mac 的文本或链接");
+        input.setMinLines(3);
+        input.setMaxLines(8);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        input.setPadding(dp(16),dp(12),dp(16),dp(12));
+        new AlertDialog.Builder(this).setTitle("发送文本到 Mac").setView(input)
+                .setPositiveButton("发送",(d,n)->{
+                    String text=input.getText().toString();
+                    if(text.trim().isEmpty()) { toast("发送内容不能为空"); return; }
+                    pendingText=text;
+                    start();
+                })
+                .setNegativeButton("取消",null)
+                .show();
+    }
+
     private void changeAddress() {
         EditText input=new EditText(this);
         input.setText(Peer.ip(this));
@@ -127,6 +374,7 @@ public final class MainActivity extends Activity {
                 start();
             }).setNegativeButton("取消",null).show();
     }
+
     private void openInbox() {
         new Thread(()->{
             Downloads.prepareDirectory();
@@ -149,6 +397,7 @@ public final class MainActivity extends Activity {
             });
         },"open-inbox").start();
     }
+
     private boolean launchFolder(Intent intent) {
         try {
             startActivity(intent);
@@ -157,11 +406,13 @@ public final class MainActivity extends Activity {
             return false;
         }
     }
+
     private void pick() {
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
         startActivityForResult(intent,42);
     }
+
     protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
         if(request==42 && result==RESULT_OK && data!=null) {
@@ -169,10 +420,12 @@ public final class MainActivity extends Activity {
             if(!pending.isEmpty()) start();
         }
     }
+
     private void pair() {
         if(busy) return;
         busy=true;
         link.setEnabled(false);
+        link.setAlpha(0.55f);
         String input=address.getText().toString().trim();
         status.setText(input.isEmpty()?"正在查找附近的 Mac…":"正在连接…");
         new Thread(()->{
@@ -201,61 +454,130 @@ public final class MainActivity extends Activity {
                     if(!token.matches("[A-F0-9]{64}")) throw new IOException("配对信息无效");
                     if(!Peer.prefs(this).edit().putString("pin",w.pin).putString("token",token)
                             .putString("ip",ip).putBoolean("enabled",true).commit()) throw new IOException("保存配对失败");
-                    runOnUiThread(()->{ if(!destroyed) { busy=false; draw(); start(); } });
+                    runOnUiThread(()->{ if(!destroyed) { busy=false; draw(); start(); syncState(); } });
                 }
             } catch(Exception e) {
                 runOnUiThread(()->{
                     if(destroyed) return;
                     if(verification!=null) verification.dismiss();
-                    busy=false; link.setEnabled(true);
+                    busy=false; link.setEnabled(true); link.setAlpha(1f);
                     status.setText(e instanceof TimeoutException?"配对超时，请重试":Peer.error(e));
                 });
             }
         },"pair").start();
     }
+
     private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
+
     private GradientDrawable round(int color,int radius) {
-        GradientDrawable d=new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius)); return d;
+        GradientDrawable d=new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radius));
+        return d;
     }
+
+    private GradientDrawable borderedRound(int color,int radius,int strokeColor) {
+        GradientDrawable d=round(color,radius);
+        d.setStroke(dp(1),strokeColor);
+        return d;
+    }
+
+    private RippleDrawable ripple(int color,int radius,int strokeColor) {
+        GradientDrawable content=strokeColor==0?round(color,radius):borderedRound(color,radius,strokeColor);
+        return new RippleDrawable(ColorStateList.valueOf(cRipple),content,round(Color.WHITE,radius));
+    }
+
     private void add(LinearLayout p,View v,int margin,int height) {
         LinearLayout.LayoutParams l=new LinearLayout.LayoutParams(-1,height==-2?-2:dp(height));
         l.topMargin=dp(margin); p.addView(v,l);
     }
-    private TextView label(LinearLayout p,String s,int size,int color,boolean bold,int margin) {
+
+    private TextView label(LinearLayout p,String s,float size,int color,boolean bold,int margin) {
         TextView v=new TextView(this); v.setText(s); v.setTextSize(size); v.setTextColor(color);
         if(bold) v.setTypeface(Typeface.DEFAULT_BOLD);
         v.setLineSpacing(dp(3),1); add(p,v,margin,-2); return v;
     }
+
     private Button button(LinearLayout p,String s,boolean primary,Runnable action) {
-        Button b=new Button(this); b.setText(s); b.setAllCaps(false); b.setTextSize(16);
-        b.setBackground(round(primary?BLUE:0xffe7eeff,15));
-        b.setTextColor(primary?Color.WHITE:BLUE); b.setOnClickListener(v->action.run());
-        add(p,b,14,54); return b;
+        Button b=new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextSize(15.5f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setStateListAnimator(null);
+        b.setBackground(ripple(primary?cBlue:cSecondaryBg,14,0));
+        b.setTextColor(primary?Color.WHITE:cBlue);
+        b.setOnClickListener(v->action.run());
+        add(p,b,12,50);
+        return b;
     }
+
+    private Button compactButton(String s,Runnable action) {
+        Button b=new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setStateListAnimator(null);
+        b.setBackground(ripple(cSecondaryBg,12,0));
+        b.setTextColor(cBlue);
+        b.setOnClickListener(v->action.run());
+        return b;
+    }
+
     private LinearLayout card(LinearLayout parent) {
-        LinearLayout p=new LinearLayout(this); p.setOrientation(LinearLayout.VERTICAL);
-        p.setPadding(dp(20),dp(20),dp(20),dp(20)); p.setBackground(round(Color.WHITE,22));
-        add(parent,p,18,-2); return p;
+        LinearLayout p=new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setPadding(dp(18),dp(18),dp(18),dp(18));
+        p.setBackground(borderedRound(cCard,20,cBorder));
+        p.setElevation(dark?0f:dp(2));
+        add(parent,p,16,-2);
+        return p;
     }
+
     private final class ProgressRow {
         final LinearLayout row;
-        final TextView title,detail;
+        final TextView title,detail,cancel;
         final ProgressBar bar;
         TransferState shown;
-        ProgressRow(LinearLayout parent,int color) {
+
+        ProgressRow(LinearLayout parent,int color,Runnable onCancel) {
             row=new LinearLayout(MainActivity.this);
             row.setOrientation(LinearLayout.VERTICAL);
-            add(parent,row,14,-2);
-            title=label(row,"",15,color,true,0);
+            row.setPadding(dp(12),dp(10),dp(12),dp(10));
+            row.setBackground(round((color & 0x00ffffff) | (dark?0x20000000:0x10000000),12));
+            add(parent,row,12,-2);
+
+            LinearLayout top=new LinearLayout(MainActivity.this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(top,new LinearLayout.LayoutParams(-1,-2));
+
+            title=new TextView(MainActivity.this);
+            title.setTextSize(14.5f);
+            title.setTextColor(color);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setMaxLines(2);
-            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            top.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+            cancel=new TextView(MainActivity.this);
+            cancel.setText("取消");
+            cancel.setTextSize(12.5f);
+            cancel.setTextColor(cDanger);
+            cancel.setTypeface(Typeface.DEFAULT_BOLD);
+            cancel.setPadding(dp(10),dp(4),dp(4),dp(4));
+            cancel.setOnClickListener(v->onCancel.run());
+            top.addView(cancel,new LinearLayout.LayoutParams(-2,-2));
+
             bar=new ProgressBar(MainActivity.this,null,android.R.attr.progressBarStyleHorizontal);
-            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(color));
+            bar.setProgressTintList(ColorStateList.valueOf(color));
             bar.setMax(100);
-            add(row,bar,4,12);
-            detail=label(row,"",13,MUTED,false,3);
+            add(row,bar,6,10);
+            detail=label(row,"",12.5f,cMuted,false,4);
             row.setVisibility(View.GONE);
         }
+
         void render(TransferState state) {
             if(state==shown) return;
             shown=state;
@@ -265,55 +587,155 @@ public final class MainActivity extends Activity {
             detail.setText(state.detail);
             bar.setIndeterminate(state.percent<0);
             if(state.percent>=0) bar.setProgress(state.percent);
+            cancel.setVisibility(state.stage==TransferState.Stage.COMPLETE?View.GONE:View.VISIBLE);
         }
     }
+
     private void draw() {
-        ScrollView scroll=new ScrollView(this); scroll.setBackgroundColor(BG);
-        scroll.setFitsSystemWindows(true);
-        LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(22),dp(30),dp(22),dp(32)); scroll.addView(root);
-        TextView title=label(root,"MyShare",26,INK,true,0);
-        title.setCompoundDrawablesWithIntrinsicBounds(R.drawable.logo,0,0,0); title.setCompoundDrawablePadding(dp(12));
+        lastHistoryHeadId=-1;
+        lastHistorySize=-1;
+        ScrollView scroll=new ScrollView(this);
+        scroll.setBackgroundColor(cBg);
+        scroll.setClipToPadding(false);
+
+        LinearLayout root=new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        final int padH=dp(20), padTop=dp(22), padBottom=dp(28);
+        root.setPadding(padH,padTop,padH,padBottom);
+        scroll.addView(root);
+
+        scroll.setOnApplyWindowInsetsListener((v,insets)->{
+            if(Build.VERSION.SDK_INT>=30) {
+                Insets bars=insets.getInsets(WindowInsets.Type.systemBars());
+                root.setPadding(padH+bars.left,padTop+bars.top,padH+bars.right,padBottom+bars.bottom);
+            } else {
+                root.setPadding(padH,padTop+insets.getSystemWindowInsetTop(),padH,padBottom+insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
+
+        // Header with brand and status badge
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        TextView title=new TextView(this);
+        title.setText("MyShare");
+        title.setTextSize(24);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setCompoundDrawablesWithIntrinsicBounds(R.drawable.logo,0,0,0);
+        title.setCompoundDrawablePadding(dp(10));
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        badgeBox=new LinearLayout(this);
+        badgeBox.setOrientation(LinearLayout.HORIZONTAL);
+        badgeBox.setGravity(Gravity.CENTER_VERTICAL);
+        badgeBox.setPadding(dp(10),dp(5),dp(12),dp(5));
+        badgeDot=new TextView(this);
+        LinearLayout.LayoutParams dotLp=new LinearLayout.LayoutParams(dp(8),dp(8));
+        dotLp.rightMargin=dp(6);
+        badgeBox.addView(badgeDot,dotLp);
+        badgeText=new TextView(this);
+        badgeText.setTextSize(12.5f);
+        badgeText.setTypeface(Typeface.DEFAULT_BOLD);
+        badgeBox.addView(badgeText);
+        header.addView(badgeBox,new LinearLayout.LayoutParams(-2,-2));
+
         LinearLayout main=card(root);
         LinearLayout inboxParent=root;
         if(!Peer.paired(this)) {
-            label(main,"连接你的 Mac",23,INK,true,0);
-            label(main,"两台设备接入同一局域网，在 Mac 上打开 MyShare，点击「开始配对」。",15,MUTED,false,10);
-            address=new EditText(this); address.setSingleLine(); address.setHint("留空自动查找，或输入 Mac IP");
-            address.setTextColor(INK); address.setTextSize(15);
-            address.setInputType(android.text.InputType.TYPE_CLASS_PHONE); add(main,address,14,52);
+            toggle=null; historyList=null; activity=null; clearBtn=null;
+            label(main,"连接你的 Mac",22,cInk,true,0);
+            label(main,"两台设备接入同一局域网，在 Mac 上打开 MyShare，点击「开始配对」。",14.5f,cMuted,false,8);
+            address=new EditText(this);
+            address.setSingleLine();
+            address.setHint("留空自动查找，或输入 Mac IP");
+            address.setHintTextColor(cMuted);
+            address.setTextColor(cInk);
+            address.setTextSize(15);
+            address.setPadding(dp(14),dp(10),dp(14),dp(10));
+            address.setBackground(borderedRound(cInputBg,12,cBorder));
+            address.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+            add(main,address,14,48);
             link=button(main,"查找并配对",true,this::pair);
-            status=label(main,pending.isEmpty()?"首次配对后，文件将自动接收。":"配对后将发送 "+pending.size()+" 个文件",14,MUTED,false,14);
+            String pendingHint=pendingText!=null?"配对后将发送待发文本":
+                (pending.isEmpty()?"首次配对后，文件与文本将自动接收。":"配对后将发送 "+pending.size()+" 个文件");
+            status=label(main,pendingHint,13.5f,cMuted,false,12);
         } else {
-            headline=label(main,"连接 Mac",24,INK,true,0);
-            hint=label(main,Peer.ip(this),14,MUTED,false,8);
+            headline=label(main,"连接 Mac",22,cInk,true,0);
+            hint=label(main,Peer.ip(this),13.5f,cMuted,false,6);
             button(main,"选择文件发到 Mac",true,this::pick);
+
+            LinearLayout textRow=new LinearLayout(this);
+            textRow.setOrientation(LinearLayout.HORIZONTAL);
+            Button clipBtn=compactButton("发剪贴板",this::sendClipboard);
+            Button msgBtn=compactButton("发文本…",this::openTextDialog);
+            LinearLayout.LayoutParams halfLeft=new LinearLayout.LayoutParams(0,dp(44),1f);
+            halfLeft.rightMargin=dp(6);
+            LinearLayout.LayoutParams halfRight=new LinearLayout.LayoutParams(0,dp(44),1f);
+            halfRight.leftMargin=dp(6);
+            textRow.addView(clipBtn,halfLeft);
+            textRow.addView(msgBtn,halfRight);
+            add(main,textRow,10,-2);
+
             toggle=button(main,"开启接收",false,()->{
                 if(LinkService.active) {
                     Peer.prefs(this).edit().putBoolean("enabled",false).apply();
                     stopService(new Intent(this,LinkService.class));
+                    syncState();
                 } else start();
             });
-            change=label(main,"更新 Mac 地址",15,BLUE,true,16);
+            change=label(main,"更新 Mac 地址",14.5f,cBlue,true,14);
             change.setOnClickListener(v->changeAddress());
+
             LinearLayout log=card(root);
-            label(log,"传输动态",16,INK,true,0);
-            outgoing=new ProgressRow(log,BLUE);
-            incoming=new ProgressRow(log,0xff007f76);
-            activity=label(log,"暂无传输记录",15,BLUE,false,10);
+            LinearLayout logHeader=new LinearLayout(this);
+            logHeader.setOrientation(LinearLayout.HORIZONTAL);
+            logHeader.setGravity(Gravity.CENTER_VERTICAL);
+            log.addView(logHeader,new LinearLayout.LayoutParams(-1,-2));
+
+            TextView logTitle=new TextView(this);
+            logTitle.setText("传输动态");
+            logTitle.setTextSize(16);
+            logTitle.setTextColor(cInk);
+            logTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            logHeader.addView(logTitle,new LinearLayout.LayoutParams(0,-2,1f));
+
+            clearBtn=new TextView(this);
+            clearBtn.setText("清空");
+            clearBtn.setTextSize(13);
+            clearBtn.setTextColor(cMuted);
+            clearBtn.setPadding(dp(8),dp(4),dp(2),dp(4));
+            clearBtn.setVisibility(View.GONE);
+            clearBtn.setOnClickListener(v->LinkService.clearHistory());
+            logHeader.addView(clearBtn);
+
+            outgoing=new ProgressRow(log,cBlue,LinkService::cancelSending);
+            incoming=new ProgressRow(log,cTeal,LinkService::cancelReceiving);
+            activity=label(log,"暂无传输记录",14.5f,cMuted,false,10);
+            historyList=new LinearLayout(this);
+            historyList.setOrientation(LinearLayout.VERTICAL);
+            historyList.setVisibility(View.GONE);
+            add(log,historyList,4,-2);
             inboxParent=log;
         }
-        button(inboxParent,"打开接受目录",false,this::openInbox);
+        button(inboxParent,"打开接收目录",false,this::openInbox);
         if(Peer.paired(this)) {
-            TextView remove=label(root,"解除配对",15,BLUE,true,22);
+            TextView remove=label(root,"解除配对",14.5f,cDanger,true,20);
+            remove.setGravity(Gravity.CENTER);
+            remove.setPadding(0,dp(6),0,dp(6));
             remove.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("解除配对？")
                 .setMessage("当前传输将中断。重新配对前，请在 Mac 端也解除配对。")
                 .setPositiveButton("解除",(d,n)->{
                     stopService(new Intent(this,LinkService.class));
                     Peer.prefs(this).edit().clear().apply();
-                    LinkService.last=""; pending.clear(); toggle=null; draw();
+                    LinkService.clearHistory(); pending.clear(); pendingText=null; toggle=null; draw(); syncState();
                 }).setNegativeButton("取消",null).show());
         }
         setContentView(scroll);
+        syncState();
     }
 }

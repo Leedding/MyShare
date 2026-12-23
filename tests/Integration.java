@@ -102,6 +102,39 @@ public final class Integration {
         }
         System.out.println("BIDIRECTIONAL BATCH AND PROGRESS PASSED");
     }
+    void textAndFolderTest(TestServer h,Path root) throws Exception {
+        String sample="你好 MyShare 🚀\n第二行 https://example.com/?a=1&b=2";
+        try(Wire w=Wire.connect(IP,pin,Wire.UPLOAD_TEXT,token)) {
+            w.sendText(sample);
+        }
+        String gotB64=h.request("receivedText");
+        String got=new String(Base64.getDecoder().decode(gotB64),UTF_8);
+        check(sample.equals(got),"upload text content");
+
+        Path dir=Files.createDirectory(root.resolve("相册目录"));
+        Files.writeString(dir.resolve("readme.txt"),"folder payload",UTF_8);
+        try(Wire w=Wire.connect(IP,pin,Wire.WATCH_V2,token)) {
+            String outbound="来自 Mac 的剪贴板 🍎\n多行内容";
+            h.request("text "+Base64.getEncoder().encodeToString(outbound.getBytes(UTF_8)));
+            check(w.in.readUnsignedByte()==Wire.TEXT,"text marker");
+            check(outbound.equals(w.receiveText()),"download text content");
+            String sentB64=h.request("sentText");
+            check(outbound.equals(new String(Base64.getDecoder().decode(sentB64),UTF_8)),"sent text echo");
+
+            h.request("send "+dir);
+            check(w.in.readUnsignedByte()==Wire.FILE,"folder zip marker");
+            Wire.Batch b=w.readBatch();
+            check(b.index==1 && b.count==1,"folder zip batch");
+            Receiver sink=new Receiver();
+            String zipName=w.receive(sink,progress);
+            check(zipName.equals("相册目录.zip"),"folder zip name: "+zipName);
+            byte[] zipBytes=sink.contents.toByteArray();
+            check(sink.committed && zipBytes.length>30 && zipBytes[0]=='P' && zipBytes[1]=='K',"valid zip archive");
+            check(h.request("sent").equals(dir.toString()),"folder sent source path");
+            w.timeout(200);
+        }
+        System.out.println("TEXT TRANSFER AND FOLDER ZIP PASSED");
+    }
     void test() throws Exception {
         Path root=Files.createTempDirectory(Path.of(".build"),"test-").toAbsolutePath();
         Path config=root.resolve("cfg"), folder=root.resolve("mac"), phone=root.resolve("phone");
@@ -140,6 +173,7 @@ public final class Integration {
             Thread.sleep(250);
             try(var files=Files.list(folder)) { check(files.count()==3,"partial file cleanup"); }
             batchTest(h,folder);
+            textAndFolderTest(h,root);
             try(Wire w=Wire.connect(IP,pin,Wire.WATCH,token)) {
                 Path source=folder.resolve(name);
                 h.request("send "+source+"\t"+source);

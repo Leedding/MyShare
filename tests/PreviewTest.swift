@@ -17,8 +17,10 @@ struct PreviewTest {
         app.applicationIconImage = NSImage(contentsOfFile: "mac/Resources/MyShare.icns")
         let model = Model()
         let root = NSHostingView(rootView: TransferWindow(model: model))
-        let window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 550,height: 556),
-                              styleMask: [.titled,.closable,.resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 560,height: 630),
+                              styleMask: [.titled,.closable,.resizable,.fullSizeContentView], backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.contentView = root
         window.title = "MyShare · 窗口测试"
         window.center()
@@ -32,14 +34,19 @@ struct PreviewTest {
         try bitmap.representation(using: .png, properties: [:])!.write(to: image)
         model.listening = true
         model.addresses = "192.168.1.22"
+        model.primaryAddress = "192.168.1.22"
         model.status = HostStatus(name: "测试手机", online: true, remaining: 0)
         model.transfers = [
             TransferProgress(id: UUID(), sending: true, batch: Batch(index: 2, count: 5, offset: 20000000, total: 140000000),
-                name: "旅行记录.mov", bytes: 42700000, size: 70000000, stage: .moving),
-            TransferProgress(id: UUID(), sending: false, batch: .single, name: "照片.png", bytes: 1670000, size: 2000000, stage: .moving)
+                name: "旅行记录.mov", bytes: 42700000, size: 70000000, stage: .moving, speed: 45_200_000),
+            TransferProgress(id: UUID(), sending: false, batch: .single, name: "照片.png", bytes: 1670000, size: 2000000, stage: .moving, speed: 12_800_000)
         ]
-        model.entries = [Entry(message: "已接收", file: note), Entry(message: "已发送", file: image),
-                         Entry(message: "准备就绪，关闭窗口后仍可接收文件", file: nil)]
+        model.entries = [
+            Entry(message: "已接收", file: note, sending: false),
+            Entry(message: "已接收文本", file: nil, textContent: "https://example.com/meeting-room", sending: false),
+            Entry(message: "已发送", file: image, sending: true),
+            Entry(message: "准备就绪，关闭窗口后仍可接收文件", file: nil)
+        ]
         func panels() -> [PreviewPanel] {
             NSApp.windows.compactMap { $0 as? PreviewPanel }.filter(\.isVisible)
         }
@@ -56,7 +63,7 @@ struct PreviewTest {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             let table = findTable(root)!
-            precondition(table.numberOfRows == 3 && table.doubleAction != nil)
+            precondition(table.numberOfRows == 4 && table.doubleAction != nil)
             window.makeFirstResponder(table)
             func color(_ row: Int, _ column: Int = 1) -> NSColor? {
                 let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView
@@ -66,21 +73,25 @@ struct PreviewTest {
             table.selectRowIndexes([0], byExtendingSelection: false)
             table.displayIfNeeded()
             precondition(color(0) == .labelColor && color(0, 0) == .labelColor)
-            precondition(color(1) == .linkColor)
+            precondition(color(2) == .linkColor)
             let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds)!
             root.cacheDisplay(in: root.bounds, to: rep)
             try! rep.representation(using: .png, properties: [:])!.write(to: dir.appendingPathComponent("window.png"))
-            table.selectRowIndexes([1], byExtendingSelection: false)
-            precondition(color(0) == .linkColor && color(1) == .labelColor)
+            table.selectRowIndexes([2], byExtendingSelection: false)
+            precondition(color(0) == .linkColor && color(2) == .labelColor)
             table.deselectAll(nil)
-            precondition(color(1) == .linkColor && color(1, 0) == .secondaryLabelColor)
+            precondition(color(2) == .linkColor && color(2, 0) == .secondaryLabelColor)
             table.previewRow(-1)
-            table.previewRow(2)
+            table.previewRow(3)
             precondition(panels().isEmpty)
+            // Text entry double click copies to pasteboard without opening Quick Look
+            table.previewRow(1)
+            precondition(panels().isEmpty)
+            precondition(NSPasteboard.general.string(forType: .string) == "https://example.com/meeting-room")
             table.previewRow(0)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                 verify(note)
-                table.selectRowIndexes([1], byExtendingSelection: false)
+                table.selectRowIndexes([2], byExtendingSelection: false)
                 table.keyDown(with: key(49))
                 verify(image)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
