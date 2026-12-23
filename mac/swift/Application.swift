@@ -63,13 +63,15 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trayMenu: NSMenu!
     private var statusMenuItem: NSMenuItem!
     private var sendClipboardItem: NSMenuItem!
+    private var hideDockMenuItem: NSMenuItem!
     private var iconResetWorkItem: DispatchWorkItem?
 
     static func main() {
         let app = NSApplication.shared
         let delegate = Application()
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        let hideDock = UserDefaults.standard.bool(forKey: Model.hideDockKey)
+        app.setActivationPolicy(hideDock ? .accessory : .regular)
         withExtendedLifetime(delegate) { app.run() }
     }
 
@@ -117,6 +119,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.showTextComposer = true
     }
     @objc private func reveal() { model.openFolder() }
+    @objc private func toggleHideDock() { model.setHideDockIcon(!model.hideDockIcon) }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let st = model.status
@@ -126,6 +129,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusMenuItem.title = "○ 尚未配对手机"
         }
         sendClipboardItem.isEnabled = model.listening && st.online
+        hideDockMenuItem.state = model.hideDockIcon ? .on : .off
     }
 
     private func buildMenus() {
@@ -175,6 +179,9 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sendClipboardItem.target = self
         tray.addItem(withTitle: "发送文本…", action: #selector(composeText), keyEquivalent: "").target = self
         tray.addItem(withTitle: "打开接收目录", action: #selector(reveal), keyEquivalent: "").target = self
+        tray.addItem(.separator())
+        hideDockMenuItem = tray.addItem(withTitle: "隐藏程序坞图标", action: #selector(toggleHideDock), keyEquivalent: "")
+        hideDockMenuItem.target = self
         tray.addItem(.separator())
         tray.addItem(withTitle: "退出 MyShare", action: #selector(NSApp.terminate(_:)), keyEquivalent: "")
         trayMenu = tray

@@ -24,7 +24,9 @@ final class Model: ObservableObject, HostEvents {
         }
     }
     @Published var launchAtLogin: Bool = false
+    @Published var hideDockIcon: Bool = false
 
+    static let hideDockKey = "MyShare.hideDockIcon"
     private static let folderKey = "MyShare.receiveFolder"
     private static let notifyKey = "MyShare.notifyOnReceive"
     private static let defaultFolder = FileManager.default.homeDirectoryForCurrentUser
@@ -53,6 +55,7 @@ final class Model: ObservableObject, HostEvents {
         } else {
             notifyOnReceive = UserDefaults.standard.bool(forKey: Self.notifyKey)
         }
+        hideDockIcon = UserDefaults.standard.bool(forKey: Self.hideDockKey)
         if Self.isAppBundle {
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
@@ -406,6 +409,19 @@ final class Model: ObservableObject, HostEvents {
         }
     }
 
+    func setHideDockIcon(_ hidden: Bool) {
+        hideDockIcon = hidden
+        UserDefaults.standard.set(hidden, forKey: Self.hideDockKey)
+        if Self.isAppBundle {
+            let wasVisible = window?.isVisible == true
+            NSApp.setActivationPolicy(hidden ? .accessory : .regular)
+            if wasVisible {
+                DispatchQueue.main.async { self.show() }
+            }
+        }
+        showToast(hidden ? "已隐藏程序坞图标，可从菜单栏打开" : "已显示程序坞图标")
+    }
+
     func clearHistory() {
         entries.removeAll()
     }
@@ -573,6 +589,10 @@ private struct SettingsPopover: View {
             Toggle("开机自动启动 MyShare", isOn: Binding(
                 get: { model.launchAtLogin },
                 set: { model.setLaunchAtLogin($0) }
+            ))
+            Toggle("隐藏程序坞图标", isOn: Binding(
+                get: { model.hideDockIcon },
+                set: { model.setHideDockIcon($0) }
             ))
             Divider()
             VStack(alignment: .leading, spacing: 6) {
