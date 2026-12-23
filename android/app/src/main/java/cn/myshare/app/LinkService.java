@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
 import cn.myshare.core.Wire;
 import java.io.*;
 import java.text.SimpleDateFormat;
@@ -337,6 +338,7 @@ public final class LinkService extends Service {
     private static final class Source {
         final Uri uri;
         String name;
+        String mimeType;
         long length=-1;
         Source(ContentResolver resolver,Uri u,int index) {
             uri=u;
@@ -348,6 +350,16 @@ public final class LinkService extends Service {
                     if(s>=0 && !cur.isNull(s)) length=cur.getLong(s);
                 }
             } catch(RuntimeException ignored) {}
+            try { mimeType=resolver.getType(uri); } catch(RuntimeException ignored) {}
+            if(mimeType==null || mimeType.isEmpty() || "application/octet-stream".equals(mimeType)) {
+                int dot=name.lastIndexOf('.');
+                if(dot>0 && dot<name.length()-1) {
+                    String ext=name.substring(dot+1).toLowerCase(Locale.ROOT);
+                    String guessed=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    if(guessed!=null && !guessed.isEmpty()) mimeType=guessed;
+                }
+            }
+            if(mimeType==null || mimeType.isEmpty()) mimeType="*/*";
         }
     }
 
@@ -384,7 +396,7 @@ public final class LinkService extends Service {
                 done++;
                 long sentBytes=meter.value!=null?meter.value.bytes:Math.max(0,source.length);
                 offset+=sentBytes;
-                addHistory(true,false,source.name,TransferState.format(sentBytes),null,null,null);
+                addHistory(true,false,source.name,TransferState.format(sentBytes),source.uri,source.mimeType,null);
                 meter.complete();
             } catch(Exception e) {
                 if(stopped) return;

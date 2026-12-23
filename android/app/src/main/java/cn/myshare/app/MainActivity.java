@@ -282,18 +282,23 @@ public final class MainActivity extends Activity {
     }
 
     private void openSavedFile(LinkService.HistoryItem item) {
+        String mime=(item.mimeType==null || item.mimeType.isEmpty())?"*/*":item.mimeType;
         Intent view=new Intent(Intent.ACTION_VIEW)
-                .setDataAndType(item.uri,item.mimeType==null?"*/*":item.mimeType)
+                .setDataAndType(item.uri,mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        view.setClipData(ClipData.newRawUri("MyShare",item.uri));
         try { startActivity(view); }
-        catch(ActivityNotFoundException | SecurityException e) { toast("没有找到可打开此文件的应用"); }
+        catch(ActivityNotFoundException e) { toast("没有找到可打开此文件的应用"); }
+        catch(SecurityException e) { toast("原文件访问权限已失效"); }
     }
 
     private void shareSavedFile(LinkService.HistoryItem item) {
+        String mime=(item.mimeType==null || item.mimeType.isEmpty())?"*/*":item.mimeType;
         Intent share=new Intent(Intent.ACTION_SEND)
-                .setType(item.mimeType==null?"*/*":item.mimeType)
+                .setType(mime)
                 .putExtra(Intent.EXTRA_STREAM,item.uri)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        share.setClipData(ClipData.newRawUri("MyShare",item.uri));
         try { startActivity(Intent.createChooser(share,"转发文件")); }
         catch(ActivityNotFoundException | SecurityException e) { toast("无法分享该文件"); }
     }
@@ -514,14 +519,20 @@ public final class MainActivity extends Activity {
 
     private void pick() {
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(intent,42);
     }
 
     protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
         if(request==42 && result==RESULT_OK && data!=null) {
+            int before=pending.size();
             collect(data,true);
+            for(int i=before;i<pending.size();i++) {
+                try { getContentResolver().takePersistableUriPermission(pending.get(i),Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                catch(RuntimeException ignored) {}
+            }
             if(!pending.isEmpty()) start();
         }
     }
