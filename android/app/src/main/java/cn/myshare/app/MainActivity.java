@@ -211,7 +211,6 @@ public final class MainActivity extends Activity {
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
         loadPalette();
-        configureSystemBars();
         if(saved!=null) {
             ArrayList<Uri> cached=saved.getParcelableArrayList("pending");
             if(cached!=null) pending.addAll(cached);
@@ -220,24 +219,40 @@ public final class MainActivity extends Activity {
             collect(getIntent(),false);
         }
         draw();
+        configureSystemBars();
         if(Peer.paired(this)) {
             if(!pending.isEmpty() || pendingText!=null || (!LinkService.active && Peer.prefs(this).getBoolean("enabled",true))) start();
         }
     }
 
-    private void configureSystemBars() {
-        Window w=getWindow();
-        w.setStatusBarColor(cBg);
-        w.setNavigationBarColor(cBg);
-        if(Build.VERSION.SDK_INT>=30) {
+    private static final class Api30 {
+        static void setSystemBarsAppearance(Window w,boolean dark) {
             WindowInsetsController c=w.getInsetsController();
             if(c!=null) {
                 int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                 c.setSystemBarsAppearance(dark?0:mask,mask);
             }
+        }
+        static Insets systemBars(WindowInsets insets) {
+            return insets.getInsets(WindowInsets.Type.systemBars());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void configureSystemBars() {
+        Window w=getWindow();
+        w.setStatusBarColor(cBg);
+        w.setNavigationBarColor(cBg);
+        View decor=w.getDecorView();
+        if(Build.VERSION.SDK_INT>=30) {
+            decor.post(()->{
+                if(destroyed) return;
+                try { Api30.setSystemBarsAppearance(w,dark); }
+                catch(Throwable ignored) {}
+            });
         } else {
             int flags=dark?0:(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-            w.getDecorView().setSystemUiVisibility(flags);
+            decor.setSystemUiVisibility(flags);
         }
     }
 
@@ -605,12 +620,14 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         scroll.setOnApplyWindowInsetsListener((v,insets)->{
-            if(Build.VERSION.SDK_INT>=30) {
-                Insets bars=insets.getInsets(WindowInsets.Type.systemBars());
-                root.setPadding(padH+bars.left,padTop+bars.top,padH+bars.right,padBottom+bars.bottom);
-            } else {
-                root.setPadding(padH,padTop+insets.getSystemWindowInsetTop(),padH,padBottom+insets.getSystemWindowInsetBottom());
-            }
+            try {
+                if(Build.VERSION.SDK_INT>=30) {
+                    Insets bars=Api30.systemBars(insets);
+                    root.setPadding(padH+bars.left,padTop+bars.top,padH+bars.right,padBottom+bars.bottom);
+                } else {
+                    root.setPadding(padH,padTop+insets.getSystemWindowInsetTop(),padH,padBottom+insets.getSystemWindowInsetBottom());
+                }
+            } catch(Throwable ignored) {}
             return insets;
         });
 
