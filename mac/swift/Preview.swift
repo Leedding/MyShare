@@ -100,6 +100,138 @@ struct Entry: Identifiable {
     var isActionable: Bool { file != nil || textContent != nil }
 }
 
+private enum FileBadgeStyle {
+    case symbol(name: String, color: NSColor)
+    case tag(text: String, color: NSColor)
+
+    static let slate = NSColor(srgbRed: 0.39, green: 0.45, blue: 0.55, alpha: 1)
+
+    static func resolve(for entry: Entry) -> FileBadgeStyle {
+        if let text = entry.textContent {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let color: NSColor = entry.sending == false
+                ? NSColor(srgbRed: 0.00, green: 0.50, blue: 0.46, alpha: 1)
+                : NSColor(srgbRed: 0.15, green: 0.39, blue: 0.92, alpha: 1)
+            if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+                return .symbol(name: "link", color: color)
+            }
+            return .symbol(name: "doc.on.clipboard.fill", color: color)
+        }
+        guard let file = entry.file else {
+            return .symbol(name: "info.circle", color: slate)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir), isDir.boolValue {
+            return .symbol(name: "folder.fill", color: NSColor(srgbRed: 0.15, green: 0.39, blue: 0.92, alpha: 1))
+        }
+
+        let ext = file.pathExtension.lowercased()
+        switch ext {
+        case "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "svg", "avif", "tif", "tiff", "ico", "raw", "dng":
+            return .symbol(name: "photo.fill", color: NSColor(srgbRed: 0.55, green: 0.36, blue: 0.96, alpha: 1))
+        case "mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv", "3gp":
+            return .symbol(name: "film.fill", color: NSColor(srgbRed: 0.88, green: 0.11, blue: 0.28, alpha: 1))
+        case "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aiff":
+            return .symbol(name: "waveform", color: NSColor(srgbRed: 0.92, green: 0.35, blue: 0.05, alpha: 1))
+        case "pdf":
+            return .symbol(name: "doc.richtext.fill", color: NSColor(srgbRed: 0.86, green: 0.15, blue: 0.15, alpha: 1))
+        case "doc", "docx", "pages", "rtf", "txt", "md", "markdown", "odt":
+            return .symbol(name: "doc.text.fill", color: NSColor(srgbRed: 0.15, green: 0.39, blue: 0.92, alpha: 1))
+        case "xls", "xlsx", "csv", "numbers", "ods", "tsv":
+            return .symbol(name: "tablecells.fill", color: NSColor(srgbRed: 0.09, green: 0.64, blue: 0.29, alpha: 1))
+        case "ppt", "pptx", "key", "odp":
+            return .symbol(name: "play.rectangle.on.rectangle.fill", color: NSColor(srgbRed: 0.85, green: 0.47, blue: 0.02, alpha: 1))
+        case "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst":
+            return .symbol(name: "doc.zipper", color: NSColor(srgbRed: 0.71, green: 0.33, blue: 0.04, alpha: 1))
+        case "apk", "aab", "dmg", "pkg", "ipa", "exe", "msi", "app", "deb", "rpm":
+            return .symbol(name: "shippingbox.fill", color: NSColor(srgbRed: 0.05, green: 0.58, blue: 0.53, alpha: 1))
+        case "json", "xml", "yaml", "yml", "toml", "ini", "html", "htm", "css", "js", "jsx", "ts", "tsx",
+             "py", "java", "kt", "swift", "c", "cpp", "h", "go", "rs", "rb", "php", "sql", "sh", "zsh", "bash", "log", "plist":
+            return .symbol(name: "chevron.left.forwardslash.chevron.right", color: NSColor(srgbRed: 0.31, green: 0.27, blue: 0.90, alpha: 1))
+        default:
+            let upper = ext.uppercased()
+            let asciiAlnum = !upper.isEmpty && upper.count <= 4 && upper.unicodeScalars.allSatisfy {
+                ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90)
+            }
+            if asciiAlnum {
+                return .tag(text: upper, color: slate)
+            }
+            return .symbol(name: "doc.fill", color: slate)
+        }
+    }
+}
+
+private final class FileBadgeView: NSView {
+    private let style: FileBadgeStyle
+    private let iconView = NSImageView()
+    private let tagLabel = NSTextField(labelWithString: "")
+
+    init(style: FileBadgeStyle) {
+        self.style = style
+        super.init(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        translatesAutoresizingMaskIntoConstraints = false
+
+        switch style {
+        case .symbol(let name, _):
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            iconView.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+            iconView.imageScaling = .scaleProportionallyDown
+            addSubview(iconView)
+            NSLayoutConstraint.activate([
+                iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+                iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 15),
+                iconView.heightAnchor.constraint(equalToConstant: 15)
+            ])
+        case .tag(let text, _):
+            tagLabel.stringValue = text
+            tagLabel.alignment = .center
+            tagLabel.font = .systemFont(ofSize: text.count >= 4 ? 6.5 : 7.5, weight: .bold)
+            tagLabel.lineBreakMode = .byClipping
+            tagLabel.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(tagLabel)
+            NSLayoutConstraint.activate([
+                tagLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+                tagLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                tagLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 1),
+                tagLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -1)
+            ])
+        }
+        applySelection(false)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func applySelection(_ selected: Bool) {
+        switch style {
+        case .symbol(_, let color):
+            if selected {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                iconView.contentTintColor = .white
+            } else {
+                layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
+                iconView.contentTintColor = color
+            }
+        case .tag(_, let color):
+            if selected {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(0.24).cgColor
+                tagLabel.textColor = .white
+            } else {
+                layer?.backgroundColor = color.withAlphaComponent(0.16).cgColor
+                tagLabel.textColor = color
+            }
+        }
+    }
+}
+
+private final class EntryCellView: NSTableCellView {
+    var badgeView: FileBadgeView?
+    var metaField: NSTextField?
+}
+
 final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private var entries = [Entry]()
     private let clock: DateFormatter = {
@@ -172,24 +304,10 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
             return cell
         }
 
-        let cell = NSTableCellView()
-        let iconView = NSImageView()
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.imageScaling = .scaleProportionallyDown
-        if let file = entry.file {
-            if FileManager.default.fileExists(atPath: file.path) {
-                iconView.image = NSWorkspace.shared.icon(forFile: file.path)
-            } else {
-                iconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
-                iconView.contentTintColor = .secondaryLabelColor
-            }
-        } else if entry.textContent != nil {
-            iconView.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
-            iconView.contentTintColor = entry.sending == false ? .systemTeal : .controlAccentColor
-        } else {
-            iconView.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
-            iconView.contentTintColor = .tertiaryLabelColor
-        }
+        let cell = EntryCellView()
+        let badge = FileBadgeView(style: FileBadgeStyle.resolve(for: entry))
+        badge.applySelection(isSelected)
+        cell.badgeView = badge
 
         let label = NSTextField(labelWithString: entry.text)
         label.font = .systemFont(ofSize: 13)
@@ -198,34 +316,34 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
         label.translatesAutoresizingMaskIntoConstraints = false
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        cell.addSubview(iconView)
+        cell.addSubview(badge)
         cell.addSubview(label)
-        cell.imageView = iconView
         cell.textField = label
         cell.toolTip = entry.file?.path ?? entry.textContent ?? entry.message
 
         var constraints = [
-            iconView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-            iconView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 18),
-            iconView.heightAnchor.constraint(equalToConstant: 18),
-            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 7),
+            badge.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+            badge.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            badge.widthAnchor.constraint(equalToConstant: 24),
+            badge.heightAnchor.constraint(equalToConstant: 24),
+            label.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 8),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
         ]
 
         if let meta = entry.metaText {
-            let badge = NSTextField(labelWithString: meta)
-            badge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-            badge.textColor = isSelected ? .labelColor : .secondaryLabelColor
-            badge.alignment = .right
-            badge.translatesAutoresizingMaskIntoConstraints = false
-            badge.setContentHuggingPriority(.required, for: .horizontal)
-            badge.setContentCompressionResistancePriority(.required, for: .horizontal)
-            cell.addSubview(badge)
+            let metaLabel = NSTextField(labelWithString: meta)
+            metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            metaLabel.textColor = isSelected ? .labelColor : .secondaryLabelColor
+            metaLabel.alignment = .right
+            metaLabel.translatesAutoresizingMaskIntoConstraints = false
+            metaLabel.setContentHuggingPriority(.required, for: .horizontal)
+            metaLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            cell.addSubview(metaLabel)
+            cell.metaField = metaLabel
             constraints.append(contentsOf: [
-                badge.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: 8),
-                badge.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
-                badge.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+                metaLabel.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: 8),
+                metaLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                metaLabel.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
             ])
         } else {
             constraints.append(label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6))
@@ -251,8 +369,10 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
             if let timeCell = view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView {
                 timeCell.textField?.textColor = isSelected ? .labelColor : .secondaryLabelColor
             }
-            if let entryCell = view(atColumn: 1, row: row, makeIfNecessary: false) as? NSTableCellView {
+            if let entryCell = view(atColumn: 1, row: row, makeIfNecessary: false) as? EntryCellView {
                 entryCell.textField?.textColor = colorForEntry(entries[row], selected: isSelected)
+                entryCell.badgeView?.applySelection(isSelected)
+                entryCell.metaField?.textColor = isSelected ? .labelColor : .secondaryLabelColor
             }
         }
     }

@@ -124,6 +124,103 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private View buildBadgeView(LinkService.HistoryItem item) {
+        FrameLayout box=new FrameLayout(this);
+        int iconRes=0;
+        String tag=null;
+        int tint;
+        if(item.isText) {
+            String raw=item.textContent==null?"":item.textContent.trim().toLowerCase(Locale.ROOT);
+            iconRes=(raw.startsWith("http://") || raw.startsWith("https://"))?R.drawable.ic_file_link:R.drawable.ic_file_text;
+            tint=item.sending?cBlue:cTeal;
+        } else {
+            String name=item.title==null?"":item.title;
+            int dot=name.lastIndexOf('.');
+            String ext=(dot>0 && dot<name.length()-1)?name.substring(dot+1).toLowerCase(Locale.ROOT):"";
+            switch(ext) {
+                case "jpg": case "jpeg": case "png": case "heic": case "heif": case "webp":
+                case "gif": case "bmp": case "svg": case "avif": case "tif": case "tiff":
+                case "ico": case "raw": case "dng":
+                    iconRes=R.drawable.ic_file_image;
+                    tint=dark?0xffa78bfa:0xff8b5cf6;
+                    break;
+                case "mp4": case "mov": case "mkv": case "avi": case "webm": case "m4v":
+                case "flv": case "wmv": case "3gp":
+                    iconRes=R.drawable.ic_file_video;
+                    tint=dark?0xfffb7185:0xffe11d48;
+                    break;
+                case "mp3": case "wav": case "m4a": case "aac": case "flac": case "ogg":
+                case "opus": case "wma": case "aiff":
+                    iconRes=R.drawable.ic_file_audio;
+                    tint=dark?0xfffb923c:0xffea580c;
+                    break;
+                case "pdf":
+                    iconRes=R.drawable.ic_file_pdf;
+                    tint=dark?0xfff87171:0xffdc2626;
+                    break;
+                case "doc": case "docx": case "pages": case "rtf": case "txt": case "md":
+                case "markdown": case "odt":
+                    iconRes=R.drawable.ic_file_doc;
+                    tint=dark?0xff60a5fa:0xff2563eb;
+                    break;
+                case "xls": case "xlsx": case "csv": case "numbers": case "ods": case "tsv":
+                    iconRes=R.drawable.ic_file_sheet;
+                    tint=dark?0xff4ade80:0xff16a34a;
+                    break;
+                case "ppt": case "pptx": case "key": case "odp":
+                    iconRes=R.drawable.ic_file_slide;
+                    tint=dark?0xfffbbf24:0xffd97706;
+                    break;
+                case "zip": case "rar": case "7z": case "tar": case "gz": case "tgz":
+                case "bz2": case "xz": case "zst":
+                    iconRes=R.drawable.ic_file_archive;
+                    tint=dark?0xfff59e0b:0xffb45309;
+                    break;
+                case "apk": case "aab": case "dmg": case "pkg": case "ipa": case "exe":
+                case "msi": case "app": case "deb": case "rpm":
+                    iconRes=R.drawable.ic_file_package;
+                    tint=dark?0xff2dd4bf:0xff0d9488;
+                    break;
+                case "json": case "xml": case "yaml": case "yml": case "toml": case "ini":
+                case "html": case "htm": case "css": case "js": case "jsx": case "ts": case "tsx":
+                case "py": case "java": case "kt": case "swift": case "c": case "cpp": case "h":
+                case "go": case "rs": case "rb": case "php": case "sql": case "sh": case "zsh":
+                case "bash": case "log": case "plist":
+                    iconRes=R.drawable.ic_file_code;
+                    tint=dark?0xff818cf8:0xff4f46e5;
+                    break;
+                default:
+                    tint=dark?0xff94a3b8:0xff64748b;
+                    String upper=ext.toUpperCase(Locale.ROOT);
+                    if(upper.matches("[A-Z0-9]{1,4}")) {
+                        tag=upper;
+                    } else {
+                        iconRes=R.drawable.ic_file_generic;
+                    }
+                    break;
+            }
+        }
+        int bgAlpha=dark?0x30000000:0x1c000000;
+        box.setBackground(round((tint & 0x00ffffff) | bgAlpha,10));
+        if(tag!=null) {
+            TextView tv=new TextView(this);
+            tv.setText(tag);
+            tv.setTextSize(tag.length()>=4?9f:10.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setTextColor(tint);
+            tv.setGravity(Gravity.CENTER);
+            tv.setSingleLine(true);
+            box.addView(tv,new FrameLayout.LayoutParams(-1,-1));
+        } else {
+            ImageView iv=new ImageView(this);
+            iv.setImageResource(iconRes);
+            iv.setImageTintList(ColorStateList.valueOf(tint));
+            FrameLayout.LayoutParams ivLp=new FrameLayout.LayoutParams(dp(20),dp(20),Gravity.CENTER);
+            box.addView(iv,ivLp);
+        }
+        return box;
+    }
+
     private View buildHistoryRow(LinkService.HistoryItem item) {
         LinearLayout row=new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -134,18 +231,10 @@ public final class MainActivity extends Activity {
         lp.topMargin=dp(8);
         row.setLayoutParams(lp);
 
-        TextView icon=new TextView(this);
-        String badge=item.isText?(item.sending?"↑文":"↓文"):(item.sending?"↑":"↓");
-        int accent=item.sending?cBlue:cTeal;
-        icon.setText(badge);
-        icon.setTextSize(12);
-        icon.setTypeface(Typeface.DEFAULT_BOLD);
-        icon.setTextColor(accent);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(round((accent & 0x00ffffff) | (dark?0x2b000000:0x1a000000),8));
-        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(34),dp(34));
-        iconLp.rightMargin=dp(10);
-        row.addView(icon,iconLp);
+        View badge=buildBadgeView(item);
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(36),dp(36));
+        iconLp.rightMargin=dp(11);
+        row.addView(badge,iconLp);
 
         LinearLayout center=new LinearLayout(this);
         center.setOrientation(LinearLayout.VERTICAL);
@@ -161,8 +250,9 @@ public final class MainActivity extends Activity {
         center.addView(title);
 
         TextView sub=new TextView(this);
+        String dir=item.sending?"↑":"↓";
         String actionHint=item.isText?"点击复制":(item.uri!=null?"点击打开 · 长按分享":"已发送");
-        sub.setText(item.time+"  ·  "+item.meta+"  ·  "+actionHint);
+        sub.setText(item.time+"  ·  "+dir+" "+item.meta+"  ·  "+actionHint);
         sub.setTextSize(12);
         sub.setTextColor(cMuted);
         sub.setMaxLines(1);
