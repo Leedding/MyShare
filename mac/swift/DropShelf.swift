@@ -160,6 +160,9 @@ final class DropShelfController {
     private var showingFeedback = false
     private var hideWorkItem: DispatchWorkItem?
     private var guardTimer: Timer?
+    private var releasedAt: TimeInterval?
+    private var leftZoneAt: TimeInterval?
+    private var animationToken = 0
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var lastDragChangeCount: Int
@@ -240,12 +243,27 @@ final class DropShelfController {
         }
     }
 
+    private func isMouseInZone() -> Bool {
+        let mouse = NSEvent.mouseLocation
+        if panel.isVisible && panel.frame.insetBy(dx: -24, dy: -24).contains(mouse) {
+            return true
+        }
+        guard let button = anchorButton, let buttonWindow = button.window else { return false }
+        let iconRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screenTop = (buttonWindow.screen ?? NSScreen.main)?.frame.maxY ?? (iconRect.maxY + 40)
+        return abs(mouse.x - iconRect.midX) <= 160 &&
+            mouse.y >= iconRect.minY - 120 &&
+            mouse.y <= screenTop
+    }
+
     private func handleDragEvent(_ event: NSEvent) {
         if event.type == .leftMouseUp {
             activeFileDrag = false
-            if proximityActive {
-                proximityActive = false
-                scheduleHide(delay: 0.25)
+            proximityActive = false
+            iconHovered = false
+            panelHovered = false
+            if panel.isVisible && !showingFeedback {
+                scheduleHide(delay: 0.16)
             }
             return
         }
@@ -258,23 +276,13 @@ final class DropShelfController {
             lastDragChangeCount = dragPB.changeCount
             activeFileDrag = dragPB.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         }
-        guard activeFileDrag, !showingFeedback,
-              let button = anchorButton, let buttonWindow = button.window else {
+        guard activeFileDrag, !showingFeedback, let button = anchorButton else {
             return
         }
-        let iconRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let screenTop = (buttonWindow.screen ?? NSScreen.main)?.frame.maxY ?? (iconRect.maxY + 40)
-        let mouse = NSEvent.mouseLocation
 
-        // Trigger early when dragging files toward the menu bar icon (within ±160pt horizontally, 120pt below menu bar).
-        let nearIcon = abs(mouse.x - iconRect.midX) <= 160 &&
-            mouse.y >= iconRect.minY - 120 &&
-            mouse.y <= screenTop
-        let insideExpandedPanel = panel.isVisible && panel.frame.insetBy(dx: -24, dy: -24).contains(mouse)
-        let shouldShow = nearIcon || insideExpandedPanel
-
-        if shouldShow {
-            if !proximityActive {
+        if isMouseInZone() {
+            leftZoneAt = nil
+            if !proximityActive || !panel.isVisible {
                 proximityActive = true
                 if let current = statusProvider?() {
                     state.deviceName = current.name
@@ -286,7 +294,7 @@ final class DropShelfController {
             }
         } else if proximityActive {
             proximityActive = false
-            scheduleHide(delay: 0.35)
+            scheduleHide(delay: 0.30)
         }
     }
 
@@ -329,6 +337,9 @@ final class DropShelfController {
     }
 
     private func show(below button: NSStatusBarButton?) {
+        releasedAt = nil
+        leftZoneAt = nil
+        animationToken += 1
         if let button, let buttonWindow = button.window {
             let screenRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
             let panelSize = panel.frame.size
@@ -342,10 +353,10 @@ final class DropShelfController {
         if !panel.isVisible {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                panel.animator().alphaValue = 1
-            }
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            panel.animator().alphaValue = 1
         }
         startGuardTimer()
     }
@@ -363,20 +374,44 @@ final class DropShelfController {
 
     private func startGuardTimer() {
         guardTimer?.invalidate()
-        guardTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
             guard let self else { return }
             if !self.panel.isVisible {
                 self.stopGuardTimer()
                 return
             }
-            if NSEvent.pressedMouseButtons == 0 {
-                self.activeFileDrag = false
-                self.proximityActive = false
+            if self.showingFeedback {
+                self.releasedAt = nil
+                self.leftZoneAt = nil
+                return
             }
-            if !self.showingFeedback && !self.panelHovered && !self.iconHovered && !self.proximityActive && NSEvent.pressedMouseButtons == 0 {
-                self.hideNow()
+            let now = ProcessInfo.processInfo.systemUptime
+            let mouseDown = (NSEvent.pressedMouseButtons & 1) != 0
+            if !mouseDown {
+                // Allow a brief grace period for performDragOperation to trigger when dropping inside the shelf.
+                if let firstRelease = self.releasedAt {
+                    if now - firstRelease >= 0.16 {
+                        self.activeFileDrag = false
+                        self.hideNow()
+                    }
+                } else {
+                    self.releasedAt = now
+                }
+                return
+            }
+            self.releasedAt = nil
+            if self.isMouseInZone() {
+                self.leftZoneAt = nil
+            } else if let leftAt = self.leftZoneAt {
+                if now - leftAt >= 0.30 {
+                    self.hideNow()
+                }
+            } else {
+                self.leftZoneAt = now
             }
         }
+        guardTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopGuardTimer() {
@@ -387,18 +422,23 @@ final class DropShelfController {
     func hideNow() {
         hideWorkItem?.cancel()
         stopGuardTimer()
+        releasedAt = nil
+        leftZoneAt = nil
         iconHovered = false
         panelHovered = false
         proximityActive = false
         state.hovered = false
         guard panel.isVisible else { return }
+        animationToken += 1
+        let token = animationToken
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            self?.panel.orderOut(nil)
-            self?.panel.alphaValue = 1
-            self?.state.feedback = .idle
+            guard let self, self.animationToken == token else { return }
+            self.panel.orderOut(nil)
+            self.panel.alphaValue = 1
+            self.state.feedback = .idle
         })
     }
 }
