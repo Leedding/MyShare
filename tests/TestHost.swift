@@ -7,6 +7,8 @@ final class TestHost: HostEvents {
     private let lock = NSLock()
     private var saved = [URL]()
     private var sent = [URL]()
+    private var savedTexts = [String]()
+    private var sentTexts = [String]()
     private var pairedCode = ""
     private var shouldAccept = false
     func ready() { started.signal() }
@@ -16,6 +18,11 @@ final class TestHost: HostEvents {
                 if message == "已接收" { saved.append(file) } else { sent.append(file) }
             }
         } else { FileHandle.standardError.write(Data((message + "\n").utf8)) }
+    }
+    func textEvent(_ message: String, text: String) {
+        lock.withLock {
+            if message == "已接收文本" { savedTexts.append(text) } else { sentTexts.append(text) }
+        }
     }
     func approval(name: String, code: String, reply: @escaping (Bool) -> Void) {
         reply(lock.withLock { pairedCode = code; return shouldAccept })
@@ -54,6 +61,15 @@ final class TestHost: HostEvents {
                     if let result { answer = result.path; break }
                     Thread.sleep(forTimeInterval: 0.02)
                 }
+            case "receivedText", "sentText":
+                for _ in 0..<100 {
+                    let result: String? = ui.lock.withLock {
+                        if input == "receivedText" { return ui.savedTexts.isEmpty ? nil : ui.savedTexts.removeFirst() }
+                        return ui.sentTexts.isEmpty ? nil : ui.sentTexts.removeFirst()
+                    }
+                    if let result { answer = Data(result.utf8).base64EncodedString(); break }
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
             case "steps":
                 answer = ui.lock.withLock {
                     defer { ui.steps.removeAll() }
@@ -63,9 +79,18 @@ final class TestHost: HostEvents {
             case "connected": answer = String(host.status.online)
             case "stop": host.stop(); return
             default:
-                guard input.hasPrefix("send ") else { throw ShareError("未知请求") }
-                let files = input.dropFirst(5).split(separator: "\t").map { URL(fileURLWithPath: String($0)) }
-                try host.enqueue(files)
+                if input.hasPrefix("send ") {
+                    let files = input.dropFirst(5).split(separator: "\t").map { URL(fileURLWithPath: String($0)) }
+                    try host.enqueue(files)
+                } else if input.hasPrefix("text ") {
+                    let encoded = String(input.dropFirst(5))
+                    guard let data = Data(base64Encoded: encoded), let text = String(data: data, encoding: .utf8) else {
+                        throw ShareError("测试文本解码失败")
+                    }
+                    try host.sendText(text)
+                } else {
+                    throw ShareError("未知请求")
+                }
             }
             print(answer)
             fflush(stdout)

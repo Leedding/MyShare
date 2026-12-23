@@ -13,14 +13,16 @@ public final class Wire implements Closeable {
     public static final int PORT = 45839;
     public static final String HELLO = "MyShare/1", FIND = "MyShare/1 find", HERE = "MyShare/1 here";
     public static final int PAIR=1, WATCH=2, UPLOAD=3, FILE=4, PING=5, OK=6, DENIED=7, ERROR=8;
-    // New modes negotiate batch metadata. Plain WATCH/UPLOAD retain the original framing.
-    public static final int WATCH_BATCH=9, UPLOAD_BATCH=10;
+    // New modes negotiate batch metadata and text transfer. Plain WATCH/UPLOAD retain the original framing.
+    public static final int WATCH_BATCH=9, UPLOAD_BATCH=10, WATCH_V2=11, UPLOAD_TEXT=12, TEXT=13;
+    public static final int MAX_TEXT_BYTES = 1048576;
     private static final int BLOCK = 65536;
     private final SSLSocket socket;
     public final DataInputStream in;
     public final DataOutputStream out;
     public final String pin;
     private boolean batches;
+    private boolean texts;
 
     public static final class Batch {
         public final int index, count;
@@ -112,9 +114,15 @@ public final class Wire implements Closeable {
             w.out.writeByte(mode);
             if (mode != PAIR) w.out.writeUTF(token);
             w.out.flush();
-            w.batches=mode==WATCH_BATCH || mode==UPLOAD_BATCH;
+            w.batches=mode==WATCH_BATCH || mode==UPLOAD_BATCH || mode==WATCH_V2;
+            w.texts=mode==WATCH_V2 || mode==UPLOAD_TEXT;
             try { w.check(); }
             catch(EOFException unsupported) {
+                if(mode==UPLOAD_TEXT) throw new IOException("Mac 端版本较旧，请升级后使用文本互传");
+                if(mode==WATCH_V2) {
+                    s.close();
+                    return connect(host,pin,WATCH_BATCH,token);
+                }
                 if(!w.batches) throw unsupported;
                 // Older Mac versions close an unknown mode before any file is sent.
                 s.close();
@@ -166,6 +174,28 @@ public final class Wire implements Closeable {
         out.flush();
         progress.finishing(n,length);
         check();
+    }
+    public boolean supportsText() { return texts; }
+    public void sendText(String content) throws IOException {
+        byte[] payload = content.getBytes(StandardCharsets.UTF_8);
+        if (payload.length == 0) throw new IOException("发送内容不能为空");
+        if (payload.length > MAX_TEXT_BYTES) throw new IOException("文本内容超过 1 MB 上限");
+        out.writeByte(TEXT);
+        out.writeInt(payload.length);
+        out.write(payload);
+        out.flush();
+        check();
+    }
+    public String receiveText() throws IOException {
+        int len = in.readInt();
+        if (len <= 0 || len > MAX_TEXT_BYTES) {
+            try { reply(ERROR); } catch(IOException ignored) {}
+            throw new IOException("文本长度异常");
+        }
+        byte[] payload = new byte[len];
+        in.readFully(payload);
+        reply(OK);
+        return new String(payload, StandardCharsets.UTF_8);
     }
     public String receive(Sink sink, Progress progress) throws IOException {
         String name = safeName(in.readUTF());
