@@ -156,12 +156,20 @@ final class DropShelfController {
     private let panel: NSPanel
     private var iconHovered = false
     private var panelHovered = false
+    private var proximityActive = false
     private var showingFeedback = false
     private var hideWorkItem: DispatchWorkItem?
     private var guardTimer: Timer?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var lastDragChangeCount: Int
+    private var activeFileDrag = false
+    private weak var anchorButton: NSStatusBarButton?
+    private var statusProvider: (() -> HostStatus)?
     var onDrop: (([URL]) -> Void)?
 
     init() {
+        lastDragChangeCount = NSPasteboard(name: .drag).changeCount
         let size = NSSize(width: 276, height: 172)
         let panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
@@ -204,9 +212,81 @@ final class DropShelfController {
                 guard let self else { return }
                 self.panelHovered = false
                 self.iconHovered = false
+                self.proximityActive = false
+                self.activeFileDrag = false
                 self.state.hovered = false
                 self.onDrop?(urls)
             }
+        }
+    }
+
+    deinit {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+    }
+
+    func startProximityMonitoring(anchor button: NSStatusBarButton, status: @escaping () -> HostStatus) {
+        anchorButton = button
+        statusProvider = status
+        lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            DispatchQueue.main.async { self?.handleDragEvent(event) }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            self?.handleDragEvent(event)
+            return event
+        }
+    }
+
+    private func handleDragEvent(_ event: NSEvent) {
+        if event.type == .leftMouseUp {
+            activeFileDrag = false
+            if proximityActive {
+                proximityActive = false
+                scheduleHide(delay: 0.25)
+            }
+            return
+        }
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else {
+            activeFileDrag = false
+            return
+        }
+        let dragPB = NSPasteboard(name: .drag)
+        if dragPB.changeCount != lastDragChangeCount {
+            lastDragChangeCount = dragPB.changeCount
+            activeFileDrag = dragPB.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        }
+        guard activeFileDrag, !showingFeedback,
+              let button = anchorButton, let buttonWindow = button.window else {
+            return
+        }
+        let iconRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screenTop = (buttonWindow.screen ?? NSScreen.main)?.frame.maxY ?? (iconRect.maxY + 40)
+        let mouse = NSEvent.mouseLocation
+
+        // Trigger early when dragging files toward the menu bar icon (within ±160pt horizontally, 120pt below menu bar).
+        let nearIcon = abs(mouse.x - iconRect.midX) <= 160 &&
+            mouse.y >= iconRect.minY - 120 &&
+            mouse.y <= screenTop
+        let insideExpandedPanel = panel.isVisible && panel.frame.insetBy(dx: -24, dy: -24).contains(mouse)
+        let shouldShow = nearIcon || insideExpandedPanel
+
+        if shouldShow {
+            if !proximityActive {
+                proximityActive = true
+                if let current = statusProvider?() {
+                    state.deviceName = current.name
+                    state.online = current.online
+                }
+                state.feedback = .idle
+                hideWorkItem?.cancel()
+                show(below: button)
+            }
+        } else if proximityActive {
+            proximityActive = false
+            scheduleHide(delay: 0.35)
         }
     }
 
@@ -272,9 +352,9 @@ final class DropShelfController {
 
     private func scheduleHide(delay: TimeInterval) {
         hideWorkItem?.cancel()
-        guard !iconHovered && !panelHovered && !showingFeedback else { return }
+        guard !iconHovered && !panelHovered && !proximityActive && !showingFeedback else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.iconHovered, !self.panelHovered, !self.showingFeedback else { return }
+            guard let self, !self.iconHovered, !self.panelHovered, !self.proximityActive, !self.showingFeedback else { return }
             self.hideNow()
         }
         hideWorkItem = work
@@ -289,7 +369,11 @@ final class DropShelfController {
                 self.stopGuardTimer()
                 return
             }
-            if !self.showingFeedback && !self.panelHovered && !self.iconHovered && NSEvent.pressedMouseButtons == 0 {
+            if NSEvent.pressedMouseButtons == 0 {
+                self.activeFileDrag = false
+                self.proximityActive = false
+            }
+            if !self.showingFeedback && !self.panelHovered && !self.iconHovered && !self.proximityActive && NSEvent.pressedMouseButtons == 0 {
                 self.hideNow()
             }
         }
@@ -305,6 +389,7 @@ final class DropShelfController {
         stopGuardTimer()
         iconHovered = false
         panelHovered = false
+        proximityActive = false
         state.hovered = false
         guard panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ ctx in

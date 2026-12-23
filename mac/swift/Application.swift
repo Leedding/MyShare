@@ -208,6 +208,9 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             button.addSubview(dropView)
+            dropShelf.startProximityMonitoring(anchor: button) { [weak self] in
+                self?.model.status ?? HostStatus(name: nil, online: false, remaining: 0)
+            }
         }
     }
 
