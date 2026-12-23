@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
     private ProgressRow outgoing,incoming;
     private EditText address;
     private Button toggle,link;
-    private AlertDialog verification;
+    private Dialog verification;
     private volatile CompletableFuture<Boolean> choice;
     private volatile boolean destroyed;
     private boolean busy;
@@ -708,19 +708,230 @@ public final class MainActivity extends Activity {
     }
 
     private void changeAddress() {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        sheet.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        FrameLayout iconBox=new FrameLayout(this);
+        iconBox.setBackground(round((cBlue & 0x00ffffff) | (dark?0x30000000:0x1a000000),10));
+        ImageView icon=new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file_link);
+        icon.setImageTintList(ColorStateList.valueOf(cBlue));
+        iconBox.addView(icon,new FrameLayout.LayoutParams(dp(19),dp(19),Gravity.CENTER));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(36),dp(36));
+        iconLp.rightMargin=dp(11);
+        header.addView(iconBox,iconLp);
+
+        TextView title=new TextView(this);
+        title.setText("更新 Mac 地址");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        TextView desc=new TextView(this);
+        desc.setText("输入配对电脑上的局域网 IPv4 地址，连接时会核对原有身份。");
+        desc.setTextSize(13.5f);
+        desc.setTextColor(cMuted);
+        desc.setLineSpacing(dp(3),1f);
+        LinearLayout.LayoutParams descLp=new LinearLayout.LayoutParams(-1,-2);
+        descLp.topMargin=dp(10);
+        sheet.addView(desc,descLp);
+
         EditText input=new EditText(this);
+        input.setSingleLine(true);
         input.setText(Peer.ip(this));
+        input.setHint("例如 192.168.1.22");
+        input.setHintTextColor(cMuted);
+        input.setTextColor(cInk);
+        input.setTextSize(16);
+        input.setTypeface(Typeface.MONOSPACE);
         input.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
         input.setSelectAllOnFocus(true);
-        new AlertDialog.Builder(this).setTitle("更新 Mac 地址").setView(input)
-            .setMessage("输入配对电脑上的局域网 IPv4 地址，连接时会核对原有身份。")
-            .setPositiveButton("重新连接",(d,n)->{
-                String next=input.getText().toString().trim();
-                try { Wire.address(next); } catch(IOException e) { toast(e.getMessage()); return; }
-                Peer.prefs(this).edit().putString("ip",next).apply();
-                stopService(new Intent(this,LinkService.class));
-                start();
-            }).setNegativeButton("取消",null).show();
+        input.setBackground(borderedRound(cInputBg,14,cBorder));
+        input.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout.LayoutParams inputLp=new LinearLayout.LayoutParams(-1,dp(50));
+        inputLp.topMargin=dp(14);
+        sheet.addView(input,inputLp);
+
+        TextView errorLabel=new TextView(this);
+        errorLabel.setTextSize(12.5f);
+        errorLabel.setTextColor(cDanger);
+        errorLabel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams errLp=new LinearLayout.LayoutParams(-1,-2);
+        errLp.topMargin=dp(6);
+        sheet.addView(errorLabel,errLp);
+
+        input.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable s) { errorLabel.setVisibility(View.GONE); }
+        });
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(18);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",dialog::dismiss);
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button okBtn=new Button(this);
+        okBtn.setText("重新连接");
+        okBtn.setAllCaps(false);
+        okBtn.setTextSize(15);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setStateListAnimator(null);
+        okBtn.setBackground(ripple(cBlue,12,0));
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setOnClickListener(v->{
+            String next=input.getText().toString().trim();
+            try { Wire.address(next); }
+            catch(IOException e) {
+                errorLabel.setText(e.getMessage());
+                errorLabel.setVisibility(View.VISIBLE);
+                return;
+            }
+            dialog.dismiss();
+            Peer.prefs(this).edit().putString("ip",next).apply();
+            stopService(new Intent(this,LinkService.class));
+            start();
+        });
+        LinearLayout.LayoutParams okLp=new LinearLayout.LayoutParams(0,dp(46),1.3f);
+        okLp.leftMargin=dp(6);
+        actions.addView(okBtn,okLp);
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.92f),dp(420));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private Dialog showPairVerificationDialog(String code,CompletableFuture<Boolean> confirm) {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        sheet.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        FrameLayout iconBox=new FrameLayout(this);
+        iconBox.setBackground(round((cBlue & 0x00ffffff) | (dark?0x30000000:0x1a000000),10));
+        ImageView icon=new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file_link);
+        icon.setImageTintList(ColorStateList.valueOf(cBlue));
+        iconBox.addView(icon,new FrameLayout.LayoutParams(dp(19),dp(19),Gravity.CENTER));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(36),dp(36));
+        iconLp.rightMargin=dp(11);
+        header.addView(iconBox,iconLp);
+
+        TextView title=new TextView(this);
+        title.setText("核对两端配对码");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        TextView codeBox=new TextView(this);
+        codeBox.setText(code);
+        codeBox.setTextSize(18);
+        codeBox.setTextColor(cBlue);
+        codeBox.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
+        codeBox.setGravity(Gravity.CENTER);
+        codeBox.setPadding(dp(14),dp(16),dp(14),dp(16));
+        codeBox.setBackground(borderedRound(cInputBg,14,(cBlue & 0x00ffffff) | (dark?0x55000000:0x33000000)));
+        LinearLayout.LayoutParams codeLp=new LinearLayout.LayoutParams(-1,-2);
+        codeLp.topMargin=dp(14);
+        sheet.addView(codeBox,codeLp);
+
+        TextView desc=new TextView(this);
+        desc.setText("请确认 Mac 显示的全部字符完全一致，再在两端同意配对。");
+        desc.setTextSize(13.5f);
+        desc.setTextColor(cMuted);
+        desc.setLineSpacing(dp(4),1f);
+        LinearLayout.LayoutParams descLp=new LinearLayout.LayoutParams(-1,-2);
+        descLp.topMargin=dp(12);
+        sheet.addView(desc,descLp);
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(18);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",()->{
+            confirm.complete(false);
+            dialog.dismiss();
+        });
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button okBtn=new Button(this);
+        okBtn.setText("一致，配对");
+        okBtn.setAllCaps(false);
+        okBtn.setTextSize(15);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setStateListAnimator(null);
+        okBtn.setBackground(ripple(cBlue,12,0));
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setOnClickListener(v->{
+            confirm.complete(true);
+            status.setText("等待 Mac 同意…");
+            dialog.dismiss();
+        });
+        LinearLayout.LayoutParams okLp=new LinearLayout.LayoutParams(0,dp(46),1.3f);
+        okLp.leftMargin=dp(6);
+        actions.addView(okBtn,okLp);
+
+        dialog.setOnCancelListener(d->confirm.complete(false));
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.92f),dp(420));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+        return dialog;
     }
 
     private void openInbox() {
@@ -796,11 +1007,7 @@ public final class MainActivity extends Activity {
                         if(destroyed) { confirm.complete(false); return; }
                         address.setText(ip);
                         status.setText("请在 Mac 和手机上核对配对码");
-                        verification=new AlertDialog.Builder(this).setTitle("核对两端配对码")
-                            .setMessage(code+"\n\n请确认 Mac 显示的全部字符一致，再在两端同意配对。")
-                            .setPositiveButton("一致，配对",(d,n)->{confirm.complete(true);status.setText("等待 Mac 同意…");})
-                            .setNegativeButton("取消",(d,n)->confirm.complete(false))
-                            .setOnCancelListener(d->confirm.complete(false)).show();
+                        verification=showPairVerificationDialog(code,confirm);
                     });
                     if(!confirm.get(85,TimeUnit.SECONDS)) throw new IOException("已取消配对");
                     w.reply(Wire.OK); w.check();
@@ -1011,11 +1218,12 @@ public final class MainActivity extends Activity {
             address.setHint("留空自动查找，或输入 Mac IP");
             address.setHintTextColor(cMuted);
             address.setTextColor(cInk);
-            address.setTextSize(15);
-            address.setPadding(dp(14),dp(10),dp(14),dp(10));
-            address.setBackground(borderedRound(cInputBg,12,cBorder));
+            address.setTextSize(15.5f);
+            address.setTypeface(Typeface.MONOSPACE);
+            address.setPadding(dp(14),dp(12),dp(14),dp(12));
+            address.setBackground(borderedRound(cInputBg,14,cBorder));
             address.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
-            add(main,address,14,48);
+            add(main,address,14,50);
             link=button(main,"查找并配对",true,this::pair);
             String pendingHint=pendingText!=null?"配对后将发送待发文本":
                 (pending.isEmpty()?"首次配对后，文件与文本将自动接收。":"配对后将发送 "+pending.size()+" 个文件");
