@@ -641,6 +641,7 @@ struct TransferWindow: View {
     @ObservedObject var model: Model
     @State private var targeted = false
     @State private var showSettings = false
+    @State private var showClearConfirm = false
     @Environment(\.colorScheme) private var scheme
 
     private var state: HostStatus { model.status }
@@ -883,10 +884,34 @@ struct TransferWindow: View {
                 Text("双击预览/复制 · 可直接拖出").font(.system(size: 11.5)).foregroundStyle(.secondary)
                 Spacer()
                 if !model.entries.isEmpty {
-                    Button("清空", action: model.clearHistory)
+                    Button("清空") { showClearConfirm = true }
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .buttonStyle(.plain)
+                        .popover(isPresented: $showClearConfirm, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("清空传输动态？")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                Text("仅清除列表记录，不会删除已保存的文件。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 8) {
+                                    Spacer()
+                                    Button("取消") { showClearConfirm = false }
+                                        .controlSize(.small)
+                                    Button("确认清空", role: .destructive) {
+                                        showClearConfirm = false
+                                        model.clearHistory()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(14)
+                            .frame(width: 230)
+                        }
                 }
             }
             ForEach(model.transfers) { item in

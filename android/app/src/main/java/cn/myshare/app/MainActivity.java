@@ -11,7 +11,9 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.*;
 import android.widget.*;
 import cn.myshare.core.Wire;
@@ -452,21 +454,171 @@ public final class MainActivity extends Activity {
     }
 
     private void openTextDialog() {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        // Header row: icon + title + live character count pill
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        sheet.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        FrameLayout iconBox=new FrameLayout(this);
+        iconBox.setBackground(round((cBlue & 0x00ffffff) | (dark?0x30000000:0x1a000000),10));
+        ImageView icon=new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file_text);
+        icon.setImageTintList(ColorStateList.valueOf(cBlue));
+        iconBox.addView(icon,new FrameLayout.LayoutParams(dp(18),dp(18),Gravity.CENTER));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(34),dp(34));
+        iconLp.rightMargin=dp(10);
+        header.addView(iconBox,iconLp);
+
+        TextView title=new TextView(this);
+        title.setText("发送文本到 Mac");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        TextView counter=new TextView(this);
+        counter.setText("0 字");
+        counter.setTextSize(12);
+        counter.setTextColor(cMuted);
+        counter.setPadding(dp(9),dp(4),dp(9),dp(4));
+        counter.setBackground(round(dark?0x22ffffff:0x101849c6,10));
+        header.addView(counter,new LinearLayout.LayoutParams(-2,-2));
+
+        // Rounded multiline editor matching MyShare card style
         EditText input=new EditText(this);
-        input.setHint("输入或粘贴要发送到 Mac 的文本或链接");
-        input.setMinLines(3);
+        input.setBackground(borderedRound(cInputBg,14,cBorder));
+        input.setHint("输入或粘贴要发送的文字、网址或验证码…");
+        input.setHintTextColor(cMuted);
+        input.setTextColor(cInk);
+        input.setTextSize(15);
+        input.setLineSpacing(dp(4),1f);
+        input.setMinLines(4);
         input.setMaxLines(8);
         input.setGravity(Gravity.TOP | Gravity.START);
-        input.setPadding(dp(16),dp(12),dp(16),dp(12));
-        new AlertDialog.Builder(this).setTitle("发送文本到 Mac").setView(input)
-                .setPositiveButton("发送",(d,n)->{
-                    String text=input.getText().toString();
-                    if(text.trim().isEmpty()) { toast("发送内容不能为空"); return; }
-                    pendingText=text;
-                    start();
-                })
-                .setNegativeButton("取消",null)
-                .show();
+        input.setPadding(dp(14),dp(12),dp(14),dp(12));
+        input.setVerticalScrollBarEnabled(true);
+        LinearLayout.LayoutParams inputLp=new LinearLayout.LayoutParams(-1,-2);
+        inputLp.topMargin=dp(14);
+        sheet.addView(input,inputLp);
+
+        // Quick helper bar: paste clipboard + clear input
+        LinearLayout tools=new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams toolsLp=new LinearLayout.LayoutParams(-1,-2);
+        toolsLp.topMargin=dp(10);
+        sheet.addView(tools,toolsLp);
+
+        TextView pasteBtn=new TextView(this);
+        pasteBtn.setText("粘贴剪贴板");
+        pasteBtn.setTextSize(13);
+        pasteBtn.setTextColor(cBlue);
+        pasteBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        pasteBtn.setPadding(dp(12),dp(6),dp(12),dp(6));
+        pasteBtn.setBackground(ripple(cSecondaryBg,10,0));
+        tools.addView(pasteBtn,new LinearLayout.LayoutParams(-2,-2));
+
+        View spacer=new View(this);
+        tools.addView(spacer,new LinearLayout.LayoutParams(0,1,1f));
+
+        TextView resetBtn=new TextView(this);
+        resetBtn.setText("清空内容");
+        resetBtn.setTextSize(13);
+        resetBtn.setTextColor(cMuted);
+        resetBtn.setPadding(dp(10),dp(6),dp(4),dp(6));
+        resetBtn.setVisibility(View.GONE);
+        resetBtn.setOnClickListener(v->input.setText(""));
+        tools.addView(resetBtn,new LinearLayout.LayoutParams(-2,-2));
+
+        // Action buttons: Cancel + Send
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(16);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",dialog::dismiss);
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button sendBtn=new Button(this);
+        sendBtn.setText("发送");
+        sendBtn.setAllCaps(false);
+        sendBtn.setTextSize(15);
+        sendBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        sendBtn.setStateListAnimator(null);
+        sendBtn.setBackground(ripple(cBlue,12,0));
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setEnabled(false);
+        sendBtn.setAlpha(0.42f);
+        LinearLayout.LayoutParams sendLp=new LinearLayout.LayoutParams(0,dp(46),1.35f);
+        sendLp.leftMargin=dp(6);
+        actions.addView(sendBtn,sendLp);
+
+        Runnable syncButton=()->{
+            String raw=input.getText()==null?"":input.getText().toString();
+            int len=raw.length();
+            boolean valid=!raw.trim().isEmpty();
+            counter.setText(len+" 字");
+            resetBtn.setVisibility(len>0?View.VISIBLE:View.GONE);
+            sendBtn.setEnabled(valid);
+            sendBtn.setAlpha(valid?1f:0.42f);
+        };
+
+        input.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable s) { syncButton.run(); }
+        });
+
+        pasteBtn.setOnClickListener(v->{
+            ClipboardManager cm=getSystemService(ClipboardManager.class);
+            if(cm==null || !cm.hasPrimaryClip() || cm.getPrimaryClip()==null || cm.getPrimaryClip().getItemCount()==0) {
+                toast("剪贴板里暂无文本");
+                return;
+            }
+            CharSequence cs=cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+            String clipText=cs==null?"":cs.toString();
+            if(clipText.trim().isEmpty()) { toast("剪贴板里暂无文本"); return; }
+            input.setText(clipText);
+            input.setSelection(clipText.length());
+        });
+
+        sendBtn.setOnClickListener(v->{
+            String text=input.getText().toString();
+            if(text.trim().isEmpty()) { toast("发送内容不能为空"); return; }
+            dialog.dismiss();
+            pendingText=text;
+            start();
+        });
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.94f),dp(440));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        input.requestFocus();
     }
 
     private void changeAddress() {
@@ -828,7 +980,12 @@ public final class MainActivity extends Activity {
             clearBtn.setTextColor(cMuted);
             clearBtn.setPadding(dp(8),dp(4),dp(2),dp(4));
             clearBtn.setVisibility(View.GONE);
-            clearBtn.setOnClickListener(v->LinkService.clearHistory());
+            clearBtn.setOnClickListener(v->new AlertDialog.Builder(this)
+                .setTitle("清空传输动态？")
+                .setMessage("仅清除当前列表记录，不会删除手机上已保存的文件。")
+                .setPositiveButton("确认清空",(d,n)->LinkService.clearHistory())
+                .setNegativeButton("取消",null)
+                .show());
             logHeader.addView(clearBtn);
 
             outgoing=new ProgressRow(log,cBlue,LinkService::cancelSending);
