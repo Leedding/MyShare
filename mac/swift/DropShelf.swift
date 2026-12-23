@@ -157,8 +157,9 @@ final class DropShelfController {
     private var iconHovered = false
     private var panelHovered = false
     private var proximityActive = false
-    private var showingFeedback = false
+    private var feedbackUntil: TimeInterval?
     private var hideWorkItem: DispatchWorkItem?
+    private var feedbackWorkItem: DispatchWorkItem?
     private var guardTimer: Timer?
     private var releasedAt: TimeInterval?
     private var leftZoneAt: TimeInterval?
@@ -170,6 +171,15 @@ final class DropShelfController {
     private weak var anchorButton: NSStatusBarButton?
     private var statusProvider: (() -> HostStatus)?
     var onDrop: (([URL]) -> Void)?
+
+    private var isShowingFeedback: Bool {
+        guard let until = feedbackUntil else { return false }
+        return ProcessInfo.processInfo.systemUptime < until
+    }
+
+    private static var isLeftMouseDown: Bool {
+        CGEventSource.buttonState(.combinedSessionState, button: .left)
+    }
 
     init() {
         lastDragChangeCount = NSPasteboard(name: .drag).changeCount
@@ -234,10 +244,10 @@ final class DropShelfController {
         lastDragChangeCount = NSPasteboard(name: .drag).changeCount
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .leftMouseDown]) { [weak self] event in
             DispatchQueue.main.async { self?.handleDragEvent(event) }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .leftMouseDown]) { [weak self] event in
             self?.handleDragEvent(event)
             return event
         }
@@ -257,17 +267,23 @@ final class DropShelfController {
     }
 
     private func handleDragEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            if panel.isVisible && !panel.frame.contains(NSEvent.mouseLocation) {
+                hideNow()
+            }
+            return
+        }
         if event.type == .leftMouseUp {
             activeFileDrag = false
             proximityActive = false
             iconHovered = false
             panelHovered = false
-            if panel.isVisible && !showingFeedback {
+            if panel.isVisible && !isShowingFeedback {
                 scheduleHide(delay: 0.16)
             }
             return
         }
-        guard (NSEvent.pressedMouseButtons & 1) != 0 else {
+        guard Self.isLeftMouseDown else {
             activeFileDrag = false
             return
         }
@@ -276,7 +292,7 @@ final class DropShelfController {
             lastDragChangeCount = dragPB.changeCount
             activeFileDrag = dragPB.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         }
-        guard activeFileDrag, !showingFeedback, let button = anchorButton else {
+        guard activeFileDrag, !isShowingFeedback, let button = anchorButton else {
             return
         }
 
@@ -294,7 +310,7 @@ final class DropShelfController {
             }
         } else if proximityActive {
             proximityActive = false
-            scheduleHide(delay: 0.30)
+            scheduleHide(delay: 0.25)
         }
     }
 
@@ -303,20 +319,23 @@ final class DropShelfController {
         state.deviceName = status.name
         state.online = status.online
         if hovered {
-            showingFeedback = false
+            feedbackUntil = nil
+            feedbackWorkItem?.cancel()
             state.feedback = .idle
             hideWorkItem?.cancel()
             show(below: button)
-        } else {
-            scheduleHide(delay: 0.55)
+        } else if !isShowingFeedback {
+            scheduleHide(delay: 0.40)
         }
     }
 
     func showResult(urls: [URL], status: HostStatus) {
         state.deviceName = status.name
         state.online = status.online
-        showingFeedback = true
         hideWorkItem?.cancel()
+        feedbackWorkItem?.cancel()
+        let duration: TimeInterval = status.online ? 1.0 : 1.6
+        feedbackUntil = ProcessInfo.processInfo.systemUptime + duration
         if status.online {
             let summary = urls.count == 1 ? urls[0].lastPathComponent : "共 \(urls.count) 个项目"
             state.feedback = .sent(summary)
@@ -325,31 +344,38 @@ final class DropShelfController {
         } else {
             state.feedback = .offline("手机未在线，请先在手机开启接收")
         }
+        animationToken += 1
+        panel.alphaValue = 1
         if !panel.isVisible {
+            if let button = anchorButton { position(below: button) }
             panel.orderFrontRegardless()
         }
+        startGuardTimer()
         let work = DispatchWorkItem { [weak self] in
-            self?.showingFeedback = false
+            self?.feedbackUntil = nil
             self?.hideNow()
         }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (status.online ? 1.0 : 1.6), execute: work)
+        feedbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func position(below button: NSStatusBarButton) {
+        guard let buttonWindow = button.window else { return }
+        let screenRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let panelSize = panel.frame.size
+        let screen = buttonWindow.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var x = screenRect.midX - panelSize.width / 2
+        x = max(visible.minX + 8, min(x, visible.maxX - panelSize.width - 8))
+        let y = screenRect.minY - panelSize.height - 6
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     private func show(below button: NSStatusBarButton?) {
         releasedAt = nil
         leftZoneAt = nil
         animationToken += 1
-        if let button, let buttonWindow = button.window {
-            let screenRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-            let panelSize = panel.frame.size
-            let screen = buttonWindow.screen ?? NSScreen.main
-            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            var x = screenRect.midX - panelSize.width / 2
-            x = max(visible.minX + 8, min(x, visible.maxX - panelSize.width - 8))
-            let y = screenRect.minY - panelSize.height - 6
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
-        }
+        if let button { position(below: button) }
         if !panel.isVisible {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
@@ -362,10 +388,11 @@ final class DropShelfController {
     }
 
     private func scheduleHide(delay: TimeInterval) {
+        guard !isShowingFeedback else { return }
         hideWorkItem?.cancel()
-        guard !iconHovered && !panelHovered && !proximityActive && !showingFeedback else { return }
+        guard !iconHovered && !panelHovered && !proximityActive else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.iconHovered, !self.panelHovered, !self.proximityActive, !self.showingFeedback else { return }
+            guard let self, !self.isShowingFeedback, !self.iconHovered, !self.panelHovered, !self.proximityActive else { return }
             self.hideNow()
         }
         hideWorkItem = work
@@ -380,14 +407,18 @@ final class DropShelfController {
                 self.stopGuardTimer()
                 return
             }
-            if self.showingFeedback {
-                self.releasedAt = nil
-                self.leftZoneAt = nil
+            let now = ProcessInfo.processInfo.systemUptime
+            if let until = self.feedbackUntil {
+                if now < until {
+                    self.releasedAt = nil
+                    self.leftZoneAt = nil
+                    return
+                }
+                self.feedbackUntil = nil
+                self.hideNow()
                 return
             }
-            let now = ProcessInfo.processInfo.systemUptime
-            let mouseDown = (NSEvent.pressedMouseButtons & 1) != 0
-            if !mouseDown {
+            if !Self.isLeftMouseDown {
                 // Allow a brief grace period for performDragOperation to trigger when dropping inside the shelf.
                 if let firstRelease = self.releasedAt {
                     if now - firstRelease >= 0.16 {
@@ -403,7 +434,7 @@ final class DropShelfController {
             if self.isMouseInZone() {
                 self.leftZoneAt = nil
             } else if let leftAt = self.leftZoneAt {
-                if now - leftAt >= 0.30 {
+                if now - leftAt >= 0.28 {
                     self.hideNow()
                 }
             } else {
@@ -421,6 +452,8 @@ final class DropShelfController {
 
     func hideNow() {
         hideWorkItem?.cancel()
+        feedbackWorkItem?.cancel()
+        feedbackUntil = nil
         stopGuardTimer()
         releasedAt = nil
         leftZoneAt = nil
