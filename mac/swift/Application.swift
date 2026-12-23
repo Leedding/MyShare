@@ -57,6 +57,7 @@ private final class StatusDropView: NSView {
 @main
 final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model = Model()
+    private let dropShelf = DropShelfController()
     private var window: NSWindow!
     private var item: NSStatusItem!
     private var trayMenu: NSMenu!
@@ -178,11 +179,16 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tray.addItem(withTitle: "退出 MyShare", action: #selector(NSApp.terminate(_:)), keyEquivalent: "")
         trayMenu = tray
 
+        dropShelf.onDrop = { [weak self] urls in
+            self?.handleMenuDrop(urls)
+        }
+
         if let button = item.button {
             let dropView = StatusDropView(frame: button.bounds)
             dropView.autoresizingMask = [.width, .height]
             dropView.onClick = { [weak self] in
                 guard let self, let btn = self.item.button else { return }
+                self.dropShelf.hideNow()
                 self.item.menu = self.trayMenu
                 btn.performClick(nil)
                 self.item.menu = nil
@@ -193,24 +199,27 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.iconResetWorkItem?.cancel()
                     btn.isHighlighted = hovered
                     self.setStatusIcon(hovered ? "arrow.up.circle.fill" : "arrow.left.arrow.right")
+                    self.dropShelf.setIconHovered(hovered, anchor: btn, status: self.model.status)
                 }
             }
             dropView.onDrop = { [weak self] urls in
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    let online = self.model.status.online
-                    self.flashStatusIcon(online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    self.model.show()
-                    if online {
-                        let summary = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) 个项目"
-                        self.model.showToast("开始发送：\(summary)")
-                    } else {
-                        self.model.showToast("手机未在线，请先在手机上开启接收")
-                    }
-                    self.model.send(urls)
+                    self?.handleMenuDrop(urls)
                 }
             }
             button.addSubview(dropView)
+        }
+    }
+
+    private func handleMenuDrop(_ urls: [URL]) {
+        let status = model.status
+        flashStatusIcon(status.online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+        dropShelf.showResult(urls: urls, status: status)
+        if status.online {
+            model.send(urls)
+        } else {
+            model.show()
+            model.showToast(status.name == nil ? "请先完成手机配对" : "手机未在线，请先在手机上开启接收")
         }
     }
 
