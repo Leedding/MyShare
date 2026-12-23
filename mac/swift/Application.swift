@@ -3,6 +3,8 @@ import SwiftUI
 
 private final class StatusDropView: NSView {
     var onDrop: (([URL]) -> Void)?
+    var onHoverChange: ((Bool) -> Void)?
+    var onClick: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -10,13 +12,34 @@ private final class StatusDropView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onClick?()
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let valid = !extractURLs(sender).isEmpty
+        if valid { onHoverChange?(true) }
+        return valid ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         extractURLs(sender).isEmpty ? [] : .copy
     }
 
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onHoverChange?(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onHoverChange?(false)
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onHoverChange?(false)
         let urls = extractURLs(sender)
         guard !urls.isEmpty else { return false }
         onDrop?(urls)
@@ -36,8 +59,10 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model = Model()
     private var window: NSWindow!
     private var item: NSStatusItem!
+    private var trayMenu: NSMenu!
     private var statusMenuItem: NSMenuItem!
     private var sendClipboardItem: NSMenuItem!
+    private var iconResetWorkItem: DispatchWorkItem?
 
     static func main() {
         let app = NSApplication.shared
@@ -135,16 +160,8 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = bar
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "MyShare")
-        item.button?.toolTip = "MyShare（可拖放文件到此发送）"
-        if let button = item.button {
-            let dropView = StatusDropView(frame: button.bounds)
-            dropView.autoresizingMask = [.width, .height]
-            dropView.onDrop = { [weak self] urls in
-                DispatchQueue.main.async { self?.model.send(urls) }
-            }
-            button.addSubview(dropView)
-        }
+        setStatusIcon("arrow.left.arrow.right")
+        item.button?.toolTip = "MyShare（可拖放文件或文件夹到此发送）"
         let tray = NSMenu()
         tray.delegate = self
         statusMenuItem = NSMenuItem(title: "○ 正在启动…", action: nil, keyEquivalent: "")
@@ -159,6 +176,57 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tray.addItem(withTitle: "打开接收目录", action: #selector(reveal), keyEquivalent: "").target = self
         tray.addItem(.separator())
         tray.addItem(withTitle: "退出 MyShare", action: #selector(NSApp.terminate(_:)), keyEquivalent: "")
-        item.menu = tray
+        trayMenu = tray
+
+        if let button = item.button {
+            let dropView = StatusDropView(frame: button.bounds)
+            dropView.autoresizingMask = [.width, .height]
+            dropView.onClick = { [weak self] in
+                guard let self, let btn = self.item.button else { return }
+                self.item.menu = self.trayMenu
+                btn.performClick(nil)
+                self.item.menu = nil
+            }
+            dropView.onHoverChange = { [weak self] hovered in
+                DispatchQueue.main.async {
+                    guard let self, let btn = self.item.button else { return }
+                    self.iconResetWorkItem?.cancel()
+                    btn.isHighlighted = hovered
+                    self.setStatusIcon(hovered ? "arrow.up.circle.fill" : "arrow.left.arrow.right")
+                }
+            }
+            dropView.onDrop = { [weak self] urls in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let online = self.model.status.online
+                    self.flashStatusIcon(online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    self.model.show()
+                    if online {
+                        let summary = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) 个项目"
+                        self.model.showToast("开始发送：\(summary)")
+                    } else {
+                        self.model.showToast("手机未在线，请先在手机上开启接收")
+                    }
+                    self.model.send(urls)
+                }
+            }
+            button.addSubview(dropView)
+        }
+    }
+
+    private func setStatusIcon(_ symbol: String) {
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "MyShare")
+        img?.isTemplate = true
+        item.button?.image = img
+    }
+
+    private func flashStatusIcon(_ symbol: String) {
+        iconResetWorkItem?.cancel()
+        setStatusIcon(symbol)
+        let reset = DispatchWorkItem { [weak self] in
+            self?.setStatusIcon("arrow.left.arrow.right")
+        }
+        iconResetWorkItem = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: reset)
     }
 }
