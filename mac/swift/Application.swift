@@ -62,6 +62,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private var trayMenu: NSMenu!
     private var statusMenuItem: NSMenuItem!
+    private var devicesMenuItem: NSMenuItem!
     private var sendClipboardItem: NSMenuItem!
     private var hideDockMenuItem: NSMenuItem!
     private var iconResetWorkItem: DispatchWorkItem?
@@ -120,15 +121,38 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func reveal() { model.openFolder() }
     @objc private func toggleHideDock() { model.setHideDockIcon(!model.hideDockIcon) }
+    @objc private func switchDevice(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String {
+            model.selectDevice(id)
+        }
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let st = model.status
         if let name = st.name {
-            statusMenuItem.title = st.online ? "● 手机在线 · \(name)" : "○ 等待连接 · \(name)"
+            let extra = st.devices.count > 1 ? "（共 \(st.devices.count) 台）" : ""
+            statusMenuItem.title = (st.online ? "● 手机在线 · \(name)" : "○ 等待连接 · \(name)") + extra
         } else {
             statusMenuItem.title = "○ 尚未配对手机"
         }
-        sendClipboardItem.isEnabled = model.listening && st.online
+        if st.devices.count > 1 {
+            devicesMenuItem.isHidden = false
+            let sub = NSMenu(title: "切换目标设备")
+            for device in st.devices {
+                let prefix = device.online ? "● " : "○ "
+                let item = NSMenuItem(title: prefix + device.name, action: #selector(switchDevice(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = device.id
+                item.state = device.active ? .on : .off
+                sub.addItem(item)
+            }
+            devicesMenuItem.submenu = sub
+        } else {
+            devicesMenuItem.isHidden = true
+            devicesMenuItem.submenu = nil
+        }
+        sendClipboardItem.title = st.online ? "发送剪贴板文本" : "发送剪贴板文本（离线暂存）"
+        sendClipboardItem.isEnabled = model.listening && st.name != nil
         hideDockMenuItem.state = model.hideDockIcon ? .on : .off
     }
 
@@ -172,6 +196,9 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem = NSMenuItem(title: "○ 正在启动…", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         tray.addItem(statusMenuItem)
+        devicesMenuItem = NSMenuItem(title: "切换目标设备", action: nil, keyEquivalent: "")
+        devicesMenuItem.isHidden = true
+        tray.addItem(devicesMenuItem)
         tray.addItem(.separator())
         tray.addItem(withTitle: "打开 MyShare", action: #selector(show), keyEquivalent: "").target = self
         tray.addItem(withTitle: "发送文件或文件夹…", action: #selector(choose), keyEquivalent: "").target = self
@@ -223,13 +250,19 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleMenuDrop(_ urls: [URL]) {
         let status = model.status
-        flashStatusIcon(status.online ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-        dropShelf.showResult(urls: urls, status: status)
         if status.online {
+            flashStatusIcon("checkmark.circle.fill")
+            dropShelf.showResult(urls: urls, status: status)
+            model.send(urls)
+        } else if status.name != nil {
+            flashStatusIcon("clock.arrow.circlepath")
+            dropShelf.showResult(urls: urls, status: status)
             model.send(urls)
         } else {
+            flashStatusIcon("exclamationmark.triangle.fill")
+            dropShelf.showResult(urls: urls, status: status)
             model.show()
-            model.showToast(status.name == nil ? "请先完成手机配对" : "手机未在线，请先在手机上开启接收")
+            model.showToast("请先完成手机配对")
         }
     }
 

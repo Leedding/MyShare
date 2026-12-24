@@ -48,15 +48,17 @@ final class QuickLook {
 }
 
 struct Entry: Identifiable {
-    let id = UUID()
-    let date = Date()
+    let id: UUID
+    let date: Date
     let message: String
     let file: URL?
     let textContent: String?
     let sending: Bool?
     let fileSize: Int64?
 
-    init(message: String, file: URL?, textContent: String? = nil, sending: Bool? = nil, fileSize: Int64? = nil) {
+    init(id: UUID = UUID(), date: Date = Date(), message: String, file: URL?, textContent: String? = nil, sending: Bool? = nil, fileSize: Int64? = nil) {
+        self.id = id
+        self.date = date
         self.message = message
         self.file = file
         self.textContent = textContent
@@ -239,6 +241,11 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
         clock.dateFormat = "HH:mm:ss"
         return clock
     }()
+    private let dayClock: DateFormatter = {
+        let clock = DateFormatter()
+        clock.dateFormat = "MM-dd HH:mm"
+        return clock
+    }()
     var preview: ((URL) -> Void)?
     var copyText: ((String) -> Void)?
     var revealFile: ((URL) -> Void)?
@@ -252,7 +259,7 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
         rowHeight = 36
         intercellSpacing = NSSize(width: 6, height: 2)
         let time = NSTableColumn(identifier: .init("time"))
-        time.width = 64
+        time.width = 76
         time.resizingMask = []
         let content = NSTableColumn(identifier: .init("entry"))
         content.resizingMask = .autoresizingMask
@@ -290,7 +297,10 @@ final class LogTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate, N
 
         if isTime {
             let cell = NSTableCellView()
-            let label = NSTextField(labelWithString: clock.string(from: entry.date))
+            let formatted = Calendar.current.isDateInToday(entry.date)
+                ? clock.string(from: entry.date)
+                : dayClock.string(from: entry.date)
+            let label = NSTextField(labelWithString: formatted)
             label.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
             label.textColor = isSelected ? .labelColor : .secondaryLabelColor
             label.translatesAutoresizingMaskIntoConstraints = false

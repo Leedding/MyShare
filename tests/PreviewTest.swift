@@ -41,7 +41,16 @@ struct PreviewTest {
         model.listening = true
         model.addresses = "192.168.1.22"
         model.primaryAddress = "192.168.1.22"
-        model.status = HostStatus(name: "测试手机", online: true, remaining: 0)
+        model.status = HostStatus(
+            name: "测试手机",
+            online: true,
+            remaining: 0,
+            devices: [
+                PairedDevice(id: "dev1", name: "测试手机", online: true, active: true),
+                PairedDevice(id: "dev2", name: "备用机", online: false, active: false)
+            ],
+            activeId: "dev1"
+        )
         model.transfers = [
             TransferProgress(id: UUID(), sending: true, batch: Batch(index: 2, count: 5, offset: 20000000, total: 140000000),
                 name: "旅行记录.mov", bytes: 42700000, size: 70000000, stage: .moving, speed: 45_200_000)
@@ -112,6 +121,14 @@ struct PreviewTest {
                         try QuickLook().show(dir.appendingPathComponent("missing.png"))
                         fatalError("missing path accepted")
                     } catch {}
+                    // Verify per-device failed batch isolation on Model
+                    model.failedBatches["dev1"] = [note]
+                    precondition(model.currentFailedFiles == [note])
+                    model.status = HostStatus(
+                        name: "备用机", online: false, remaining: 0,
+                        devices: model.status.devices, activeId: "dev2"
+                    )
+                    precondition(model.currentFailedFiles.isEmpty)
                     print("SWIFT WINDOW AND QUICK LOOK PASSED")
                     app.terminate(nil)
                 }

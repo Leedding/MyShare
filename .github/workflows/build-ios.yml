@@ -1,0 +1,49 @@
+name: Build iOS IPA (TrollStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS runner"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
+          - macos-26
+  push:
+    branches:
+      - main
+      - "feat/**"
+    paths:
+      - "ios/**"
+      - "build-ios.sh"
+      - "mac/Resources/MyShare.icns"
+      - ".github/workflows/build-ios.yml"
+
+jobs:
+  build-ios:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build MyShare.ipa
+        run: |
+          chmod +x build-ios.sh
+          ./build-ios.sh
+
+      - name: Upload MyShare.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyShare-iOS-TrollStore
+          path: dist/MyShare.ipa
+          if-no-files-found: error
