@@ -30,9 +30,10 @@ plutil -lint "$app/Contents/Info.plist"
 plutil -lint "$ext/Contents/Info.plist"
 plutil -lint mac/share/Entitlements.plist
 
-swiftc -target arm64-apple-macosx15.0 -module-cache-path .build/module-cache \
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+xcrun --sdk macosx swiftc -sdk "$sdk" -target arm64-apple-macosx15.0 -module-cache-path .build/module-cache \
     -parse-as-library -Osize -whole-module-optimization mac/swift/*.swift -o "$app/Contents/MacOS/MyShare"
-swiftc -target arm64-apple-macosx15.0 -module-cache-path .build/module-cache \
+xcrun --sdk macosx swiftc -sdk "$sdk" -target arm64-apple-macosx15.0 -module-cache-path .build/module-cache \
     -application-extension -module-name ShareExtension -parse-as-library -Osize \
     -Xlinker -e -Xlinker _NSExtensionMain \
     mac/share/ShareViewController.swift -o "$ext/Contents/MacOS/ShareExtension"

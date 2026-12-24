@@ -1,6 +1,6 @@
 # MyShare
 
-用于 Mac、Android 和 iOS（TrollStore）之间的局域网文件与文本互传，支持多设备白名单切换。两端直接建立 TLS 连接，数据不经过云服务。Mac 2.3 使用 Swift、SwiftUI 和 AppKit，适用于 Apple 芯片 Mac，要求 macOS 15 或更高版本。Android 1.4 支持 Android 10 及以上；iOS 1.4 支持 iOS 15.0 及以上（支持 TrollStore 侧载，内置多播发现与「文件」App 目录可见），均自适应浅色与深色模式。
+用于 Mac、Android 和 iOS（TrollStore）之间的局域网文件与文本互传，支持 **电脑 ↔ 手机** 与 **手机 ↔ 手机** 局域网直传以及多设备白名单切换。两端直接建立 TLS 1.3 证书钉扎连接，数据不经过任何云服务。v2.4.0 统一三端版本：Mac 使用 Swift、SwiftUI 和 AppKit，适用于 Apple 芯片 Mac（macOS 15+）；Android 支持 Android 10+；iOS 支持 iOS 15.0+（TrollStore 侧载，内置多播发现、Share Extension 与「文件」App 目录可见），三端均自适应浅色与深色模式。
 
 ## 多选发送、文件夹、文本互传与进度
 
@@ -26,15 +26,18 @@
 
 | 方向 | 操作 | 默认保存目录 |
 | --- | --- | --- |
-| Android → Mac | 在相册或文件管理器选中一个或多个文件，点“分享” → “MyShare”，也可从应用内选文件 | `~/Downloads/MyShare/` |
-| Mac → Android | 手机显示在线时，拖文件到 Mac 窗口，或点击“选择文件发到手机”。也可拖到程序坞/菜单栏图标，或在访达/浏览器中“右键 → 共享… → MyShare” | `/storage/emulated/0/Download/MyShare/` |
+| Android / iOS → Mac | 在相册、文件管理器或应用内选择文件/文本，通过系统分享给 MyShare 或应用内发送 | `~/Downloads/MyShare/` |
+| Mac → Android / iOS | 拖文件到 Mac 窗口、菜单栏投放框、程序坞图标，或访达/浏览器“右键 → 共享… → MyShare” | Android: `/storage/emulated/0/Download/MyShare/`<br>iOS: 「文件」App → `我的 iPhone → MyShare` |
+| 手机 ↔ 手机 | 手机 A 切换顶部「本机接收端」并开启接收端 → 点「允许新设备配对」；手机 B 在「连接设备」点「查找并配对」（已配对过其他设备时在「多设备管理 → 添加新设备」中发起），两端核对配对码同意后即可双向互传 | 同上 |
 
 Mac 默认使用当前用户的下载目录（可在偏好设置中更改）。Android 使用主共享存储的 Download/MyShare，表中是机主用户的典型完整路径。双向传输会等待对方写入完成的回执。Mac 端拖入或选择的文件夹会自动打包为 `.zip` 发送。接收程序不会自动打开文件。
 
 - Mac 关闭窗口后仍在运行，点击程序坞图标或菜单栏可重新打开。退出应用或电脑休眠期间无法传输。
 - 手机在配对后开启前台接收服务，可以切换到其他应用。点击“暂停接收”或通知中的“停止”会中断传输。重新分享会启动服务。重启手机或被系统清理后，请打开 MyShare 并检查接收状态。
 - 支持离线暂存待发：当对端暂未在线时，拖放文件、选择文件、发文本、菜单栏投放框或右键共享均可先加入待发队列，待对端上线后自动续发；也支持随时一键清空待发队列。
-- 支持多设备白名单管理与切换：Mac 可同时信任多台手机并在顶部设备菜单、菜单栏或偏好设置中切换当前发送目标；Android 可配对多台 Mac（如公司 Mac / 家里 Mac），支持自定义设备备注名与一键切换连接。每台设备保持独立的 TLS 证书指纹与令牌校验。
+- 支持系统分享多目标选择：当手机同时配对了 Mac 和另一部手机（或多台设备）时，通过相册/文件 App 系统分享给 MyShare 会自动弹出「选择发送目标」卡片，单个目标时直接发送。
+- 支持接收端存储空间预检与拒收隔离：收件前检查目标目录剩余空间并保留至少 1 GB 安全余量，空间不足时立即明确拒收，发件端中止同批次剩余文件并提示失败，不再自动无限重发。
+- 支持多设备白名单管理与切换：Mac 可同时信任多台手机并在顶部设备菜单、菜单栏或偏好设置中切换当前发送目标；Android 与 iOS 均可配对多台设备（Mac 或手机），支持自定义设备备注名与一键切换连接。每台设备保持独立的 TLS 证书指纹与令牌校验。
 - Android 在实际文件收发期间动态持有唤醒锁（`PARTIAL_WAKE_LOCK`）与 Wi-Fi 性能锁，传输结束立即释放，息屏传大文件更稳定且待机零耗电。
 - 暂无断点续传。网络中断时，请先检查接收端有没有完整文件，再重发失败的部分。Mac 对同名文件自动加序号，Android 交由系统下载库处理。
 
@@ -67,6 +70,7 @@ Mac 客户端运行时无需 Java。使用 Xcode 命令行工具编译 Swift 客
 | `./build-mac.sh` | 使用 swiftc 编译、打包和本地签名。默认输出到 dist，支持传入 `--install`（或 `-i`）一键退出旧版、安装至 `/Applications/MyShare.app`、注册共享扩展并重启 |
 | `./build-android.sh` | Android SDK Platform 35 和 Build Tools 35.0.0，使用 javac、aapt2、d8、zipalign 和 apksigner 构建 APK |
 | `./build-ios.sh` | 使用 Xcode 的 `iPhoneOS.sdk` 编译 arm64 iOS 15.0+ 主程序与 ShareExtension 并生成 TrollStore 侧载包 `dist/MyShare.ipa`（也可通过 `.github/workflows/build-ios.yml` 云端自动构建） |
+| `.github/workflows/release.yml` | 推送 `v*` Tag 时自动构建三端安装包（`MyShare-macOS-arm64.zip`、`MyShare.apk`、`MyShare.ipa`）并发布 GitHub Release |
 | `ios/` | iOS 15.0+ 原生 Swift/SwiftUI 客户端、Core 协议层与 ShareExtension（TrollStore 侧载，收件位于「文件」App 的 `我的 iPhone → MyShare`） |
 | `./test.sh` | 通过本机 127.0.0.1 的独立端口 45849 测试 Swift 服务端和 Java 手机协议，不占用正式服务端口 |
 | `./test-preview.sh` | 使用独立测试窗口和临时文件检查传输动态、原生浮窗、切换、Esc 关闭及缺失文件处理 |
