@@ -3,7 +3,24 @@ import Darwin
 
 enum MacDiscovery {
     static func discover(port: UInt16 = WireProtocol.port, expectedPin: String = "",
-                         includeLoopback: Bool = false, timeoutSeconds: TimeInterval = 1.8) throws -> String {
+                         excludePin: String = "", includeLoopback: Bool = false,
+                         timeoutSeconds: TimeInterval = 1.8) throws -> String {
+        let candidates = try discoverCandidates(
+            port: port,
+            expectedPin: expectedPin,
+            excludePin: excludePin,
+            includeLoopback: includeLoopback,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard let first = candidates.first else {
+            throw ClientError("没有发现对方设备，请检查局域网或输入 IP", isNetworkDrop: true)
+        }
+        return first
+    }
+
+    static func discoverCandidates(port: UInt16 = WireProtocol.port, expectedPin: String = "",
+                                   excludePin: String = "", includeLoopback: Bool = false,
+                                   timeoutSeconds: TimeInterval = 1.2) throws -> [String] {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw ClientError("无法创建局域网发现套接字", isNetworkDrop: true) }
         defer { close(fd) }
@@ -32,6 +49,8 @@ enum MacDiscovery {
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var buf = [UInt8](repeating: 0, count: 256)
+        var seen = Set<String>()
+        var found = [String]()
         while Date() < deadline {
             var from = sockaddr_in()
             var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -40,20 +59,67 @@ enum MacDiscovery {
                     recvfrom(fd, &buf, buf.count, 0, sa, &fromLen)
                 }
             }
-            if count <= 0 { continue }
+            if count <= 0 {
+                if expectedPin.isEmpty && !found.isEmpty { break }
+                continue
+            }
             var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             var sinAddr = from.sin_addr
             guard inet_ntop(AF_INET, &sinAddr, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
             let ip = String(cString: hostBuf)
             guard WireProtocol.isLocalIPv4(ip) else { continue }
-            if let text = String(bytes: buf.prefix(count), encoding: .utf8),
-               text.hasPrefix(WireProtocol.here + " ") {
-                if expectedPin.isEmpty || text == WireProtocol.here + " " + expectedPin {
-                    return ip
+            guard let text = String(bytes: buf.prefix(count), encoding: .utf8),
+                  text.hasPrefix(WireProtocol.here + " ") else { continue }
+            let replyPin = String(text.dropFirst(WireProtocol.here.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !excludePin.isEmpty && replyPin.caseInsensitiveCompare(excludePin) == .orderedSame {
+                continue
+            }
+            if !expectedPin.isEmpty {
+                if replyPin.caseInsensitiveCompare(expectedPin) == .orderedSame {
+                    return [ip]
                 }
+            } else if seen.insert(ip).inserted {
+                found.append(ip)
             }
         }
-        throw ClientError("没有发现 Mac，请检查局域网或输入 IP", isNetworkDrop: true)
+        guard !found.isEmpty else {
+            throw ClientError("没有发现对方设备，请检查局域网或输入 IP", isNetworkDrop: true)
+        }
+        return found
+    }
+
+    static func lanAddresses() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(first) }
+        var pairs = [(String, String)]()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &sin, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: hostBuf)
+            guard WireProtocol.isLocalIPv4(ip), !ip.hasPrefix("127.") else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            pairs.append((name, ip))
+        }
+        pairs.sort { a, b in
+            let aw = a.0.hasPrefix("en")
+            let bw = b.0.hasPrefix("en")
+            return aw == bw ? a.0 < b.0 : aw
+        }
+        var result = [String]()
+        for (_, ip) in pairs {
+            if !result.contains(ip) { result.append(ip) }
+            if result.count >= 3 { break }
+        }
+        return result
     }
 
     private static func broadcastTargets(includeLoopback: Bool) -> [String] {

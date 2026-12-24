@@ -49,9 +49,9 @@
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MyShare 通过局域网与已配对的 Mac 互传文件与文本。</string>
+    <string>MyShare 通过局域网与已配对的电脑或手机互传文件与文本。</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>用于选择相册中的照片或视频发送到 Mac。</string>
+    <string>用于选择相册中的照片或视频发送给已配对的设备。</string>
     <key>CFBundleIcons</key>
     <dict>
         <key>CFBundlePrimaryIcon</key>

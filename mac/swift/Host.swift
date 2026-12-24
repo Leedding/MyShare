@@ -63,6 +63,7 @@ private struct SendTask {
     let sourceURL: URL
     let cleanupDir: URL?
     let batch: Batch
+    let batchID: UUID
 
     func cleanup() {
         if let cleanupDir { try? FileManager.default.removeItem(at: cleanupDir) }
@@ -78,14 +79,25 @@ private enum Outbound {
     }
 }
 
+// One FIFO per phone, shared across replacement connections. Only its current
+// writer consumes the head, and only after an ACK or an explicit rejection.
+private final class SendQueue {
+    var staged: [PendingOutbound]
+    var items = [Outbound]()
+    var count: Int { staged.reduce(items.count) { $0 + $1.itemCount } }
+
+    init(staged: [PendingOutbound]) { self.staged = staged }
+}
+
 private final class Outbox {
     let channel: Channel
     let supportsText: Bool
-    var items = [Outbound]()
-    var userCancelled = false
+    let queue: SendQueue
+    let finished = DispatchSemaphore(value: 0)
     var connectionFailed = false
     let wake = DispatchSemaphore(value: 0)
-    init(_ channel: Channel, supportsText: Bool) {
+    init(_ channel: Channel, supportsText: Bool, queue: SendQueue) {
+        self.queue = queue
         self.channel = channel
         self.supportsText = supportsText
     }
@@ -208,12 +220,7 @@ final class Host {
     }
 
     private func closeSessions() {
-        for box in outboxes.values {
-            box.userCancelled = true
-            box.items.forEach { $0.cleanup() }
-            box.items.removeAll()
-            box.cancel()
-        }
+        for box in outboxes.values { box.cancel() }
         outboxes.removeAll()
         pendingQueues.removeAll()
         sessions.values.forEach { $0.forceCancel() }
@@ -236,10 +243,7 @@ final class Host {
 
     func cancelSending() {
         let cancelled = lock.withLock { () -> Bool in
-            guard let id = activePhoneLocked?.id, let box = outboxes[id] else { return false }
-            box.userCancelled = true
-            box.items.forEach { $0.cleanup() }
-            box.items.removeAll()
+            guard let id = activePhoneLocked?.id, let box = outboxes.removeValue(forKey: id) else { return false }
             box.cancel()
             return true
         }
@@ -276,12 +280,7 @@ final class Host {
         let (removed, connectionsToCancel): (Phone?, [NWConnection]) = try lock.withLock {
             guard let index = phones.firstIndex(where: { $0.id == id }) else { return (nil, []) }
             let target = phones.remove(at: index)
-            if let box = outboxes.removeValue(forKey: id) {
-                box.userCancelled = true
-                box.items.forEach { $0.cleanup() }
-                box.items.removeAll()
-                box.cancel()
-            }
+            outboxes.removeValue(forKey: id)?.cancel()
             var toCancel = [NWConnection]()
             for (key, owner) in sessionOwners where owner == id {
                 if let conn = sessions[key] { toCancel.append(conn) }
@@ -382,6 +381,7 @@ final class Host {
             throw error
         }
 
+        let batchID = UUID()
         var offset: Int64 = 0
         return prepared.enumerated().map { index, item in
             defer { offset += item.size }
@@ -389,7 +389,8 @@ final class Host {
                 url: item.sendURL,
                 sourceURL: item.sourceURL,
                 cleanupDir: item.cleanupDir,
-                batch: Batch(index: Int32(index + 1), count: Int32(prepared.count), offset: offset, total: total)
+                batch: Batch(index: Int32(index + 1), count: Int32(prepared.count), offset: offset, total: total),
+                batchID: batchID
             ))
         }
     }
@@ -397,6 +398,7 @@ final class Host {
     private static func coalesceToPending(_ items: [Outbound]) -> [PendingOutbound] {
         var result = [PendingOutbound]()
         var fileGroup = [URL]()
+        var batchID: UUID?
         func flushFiles() {
             if !fileGroup.isEmpty {
                 result.append(.files(fileGroup))
@@ -406,6 +408,8 @@ final class Host {
         for item in items {
             switch item {
             case .file(let task):
+                if task.batchID != batchID { flushFiles() }
+                batchID = task.batchID
                 fileGroup.append(task.sourceURL)
             case .text(let content):
                 flushFiles()
@@ -470,14 +474,15 @@ final class Host {
                     ui?.event("手机未在线，已暂存 \(files.count) 个项目，上线后自动发送", file: nil)
                     return true
                 }
-                guard tasks.count + box.items.count <= 2048 else { throw ShareError("发送队列已满，请分批发送") }
-                box.items.append(contentsOf: tasks)
-                let fileCount = box.items.reduce(0) { count, item in
+                guard tasks.count + box.queue.count <= 2048 else { throw ShareError("发送队列已满，请分批发送") }
+                let wake = box.queue.items.isEmpty
+                box.queue.items.append(contentsOf: tasks)
+                let fileCount = box.queue.items.reduce(0) { count, item in
                     if case .file = item { return count + 1 }
                     return count
                 }
                 ui?.event("待发送  ·  \(fileCount) 个文件", file: nil)
-                for _ in tasks { box.wake.signal() }
+                if wake { box.wake.signal() }
                 return false
             }
             if queued { ui?.stateChanged() }
@@ -510,9 +515,9 @@ final class Host {
                 return true
             }
             guard box.supportsText else { throw ShareError("手机端版本较旧，请升级后使用文本互传") }
-            guard box.items.count < 2048 else { throw ShareError("发送队列已满，请稍后再试") }
-            box.items.append(.text(text))
-            box.wake.signal()
+            guard box.queue.count < 2048 else { throw ShareError("发送队列已满，请稍后再试") }
+            box.queue.items.append(.text(text))
+            if box.queue.items.count == 1 { box.wake.signal() }
             return false
         }
         if queued { ui?.stateChanged() }
@@ -573,7 +578,7 @@ final class Host {
             let meter = TransferMeter(sending: false, batch: batch, ui: ui)
             let destination = folder
             do {
-                let target = try FileTransfer(channel: channel, meter: meter).receive(in: destination) { [weak self] in
+                let target = try FileTransfer(channel: channel, meter: meter).receive(in: destination, batch: batch) { [weak self] in
                     self?.isPhoneAuthorized(matched.id) ?? false
                 }
                 meter.finish(true)
@@ -646,15 +651,17 @@ final class Host {
     }
 
     private func watch(_ channel: Channel, phoneId: String, token: String, batches: Bool, supportsText: Bool) throws {
-        let box = Outbox(channel, supportsText: supportsText)
-        let accepted = lock.withLock {
-            guard !stopped, let matched = matchPhoneLocked(token), matched.id == phoneId else { return false }
-            outboxes[phoneId]?.cancel()
+        let session = lock.withLock { () -> (Outbox, DispatchSemaphore?)? in
+            guard !stopped, matchPhoneLocked(token)?.id == phoneId else { return nil }
+            let previous = outboxes[phoneId]
+            let queue = previous?.queue ?? SendQueue(staged: pendingQueues.removeValue(forKey: phoneId) ?? [])
+            let box = Outbox(channel, supportsText: supportsText, queue: queue)
             outboxes[phoneId] = box
             if activePhoneId == nil { activePhoneId = phoneId }
-            return true
+            previous?.cancel()
+            return (box, previous?.finished)
         }
-        guard accepted else { return }
+        guard let (box, predecessor) = session else { return }
         channel.connection.stateUpdateHandler = { [weak self, weak box] state in
             guard let self, let box else { return }
             switch state {
@@ -664,70 +671,29 @@ final class Host {
             default: break
             }
         }
-        var peerRejectedCurrent: SendTask?
-        var requeueCurrent: Outbound?
+        // Acknowledge the new connection immediately, even during ZIP preparation.
+        // Always join the previous writer before touching the head, including on a
+        // failed handshake. This also serializes three or more rapid replacements.
+        let handshake = Result { try channel.reply(Wire.ok) }
+        predecessor?.wait()
         defer {
             channel.connection.stateUpdateHandler = nil
-            let (rejectedURLs, requeuedCount, cancelled) = lock.withLock { () -> ([URL], Int, Bool) in
-                if outboxes[phoneId] === box { outboxes[phoneId] = nil }
-                let stillPaired = !stopped && phones.contains(where: { $0.id == phoneId })
-                if box.userCancelled || !stillPaired {
-                    requeueCurrent?.cleanup()
-                    peerRejectedCurrent?.cleanup()
-                    box.items.forEach { $0.cleanup() }
-                    box.items.removeAll()
-                    return ([], 0, true)
-                }
-                if let rejected = peerRejectedCurrent {
-                    var urls = [rejected.sourceURL]
-                    let restFiles = box.items.compactMap { item -> URL? in
-                        if case .file(let task) = item { return task.sourceURL }
-                        return nil
-                    }
-                    urls.append(contentsOf: restFiles)
-                    rejected.cleanup()
-                    box.items.forEach { $0.cleanup() }
-                    box.items.removeAll()
-                    return (urls, 0, false)
-                }
-                var toRequeue = [Outbound]()
-                if let current = requeueCurrent { toRequeue.append(current) }
-                toRequeue.append(contentsOf: box.items)
-                box.items.removeAll()
-                let pendingEntries = Self.coalesceToPending(toRequeue)
-                let existingCount = pendingItemCountLocked(for: phoneId)
-                let addCount = pendingEntries.reduce(0) { $0 + $1.itemCount }
-                var actuallyRequeued = 0
-                if !pendingEntries.isEmpty, existingCount + addCount <= 2048 {
-                    pendingQueues[phoneId, default: []].insert(contentsOf: pendingEntries, at: 0)
-                    actuallyRequeued = addCount
-                }
-                toRequeue.forEach { $0.cleanup() }
-                return ([], actuallyRequeued, false)
-            }
-            if !cancelled {
-                if requeuedCount > 0 {
-                    ui?.event("连接已断开，已将 \(requeuedCount) 个项目转入待发队列，手机上线后自动续发", file: nil)
-                }
-                if !rejectedURLs.isEmpty {
-                    ui?.failedBatch(rejectedURLs, phoneId: phoneId)
-                }
-            }
-            ui?.stateChanged()
+            finishWatch(box, phoneId: phoneId)
+            box.finished.signal()
         }
-        try channel.reply(Wire.ok)
+        try handshake.get()
         ui?.stateChanged()
-        let staged = lock.withLock { () -> [PendingOutbound] in
-            guard outboxes[phoneId] === box, let items = pendingQueues[phoneId], !items.isEmpty else { return [] }
-            pendingQueues[phoneId] = nil
-            return items
-        }
+        let queue = box.queue
+        let staged = lock.withLock { outboxes[phoneId] === box ? queue.staged : [] }
         if !staged.isEmpty {
-            let totalStaged = staged.reduce(0) { $0 + $1.itemCount }
-            ui?.event("手机已上线，自动发送暂存的 \(totalStaged) 个项目", file: nil)
-            ui?.stateChanged()
-            var preparedItems = [Outbound]()
+            let total = staged.reduce(0) { $0 + $1.itemCount }
+            ui?.event("手机已上线，自动发送暂存的 \(total) 个项目", file: nil)
+            var prepared = [Outbound]()
             for item in staged {
+                guard lock.withLock({ outboxes[phoneId]?.queue === queue }) else {
+                    prepared.forEach { $0.cleanup() }
+                    return
+                }
                 switch item {
                 case .files(let urls):
                     let existing = urls.filter { FileManager.default.isReadableFile(atPath: $0.path) }
@@ -735,89 +701,110 @@ final class Host {
                         ui?.event("部分暂存文件已移动或删除，已跳过", file: nil)
                     }
                     if !existing.isEmpty {
-                        do {
-                            let tasks = try Self.prepareFiles(existing)
-                            preparedItems.append(contentsOf: tasks)
-                        } catch {
-                            ui?.event("暂存文件准备失败  ·  \(error.localizedDescription)", file: nil)
-                        }
+                        do { prepared.append(contentsOf: try Self.prepareFiles(existing)) }
+                        catch { ui?.event("暂存文件准备失败  ·  \(error.localizedDescription)", file: nil) }
                     }
-                case .text(let content):
-                    if box.supportsText {
-                        preparedItems.append(.text(content))
-                    } else {
-                        ui?.event("手机端版本较旧，已跳过暂存文本", file: nil)
-                    }
+                case .text(let content): prepared.append(.text(content))
                 }
             }
-            if !preparedItems.isEmpty {
-                let inserted = lock.withLock { () -> Bool in
-                    guard outboxes[phoneId] === box, !box.connectionFailed else { return false }
-                    box.items.append(contentsOf: preparedItems)
-                    for _ in preparedItems { box.wake.signal() }
-                    return true
+            lock.withLock {
+                queue.staged.removeAll()
+                // New user sends may have arrived while ditto was running.
+                queue.items.insert(contentsOf: prepared, at: 0)
+            }
+        }
+
+        while true {
+            let next: (Bool, Outbound?) = lock.withLock {
+                guard outboxes[phoneId] === box, !box.connectionFailed else { return (false, nil) }
+                return (true, queue.items.first)
+            }
+            guard next.0 else { return }
+            guard let item = next.1 else {
+                if box.wake.wait(timeout: .now() + 20) == .timedOut {
+                    channel.timeout = 10
+                    try channel.reply(Wire.ping)
+                    try channel.check()
                 }
-                if !inserted {
-                    preparedItems.forEach { $0.cleanup() }
-                    lock.withLock {
-                        pendingQueues[phoneId, default: []].insert(contentsOf: staged, at: 0)
+                continue
+            }
+            switch item {
+            case .file(let task):
+                let meter = TransferMeter(sending: true, batch: task.batch, ui: ui)
+                channel.timeout = 60
+                do {
+                    try FileTransfer(channel: channel, meter: meter).send(task.url, metadata: batches ? task.batch : nil)
+                    lock.withLock { queue.items.removeFirst(1) }
+                    task.cleanup()
+                    meter.finish(true)
+                    ui?.event("已发送", file: task.sourceURL)
+                } catch {
+                    meter.finish(false)
+                    if error is PeerRejectedError {
+                        rejectBatch(task, box: box, phoneId: phoneId, error: error)
+                    }
+                    return
+                }
+            case .text(let content):
+                guard supportsText else {
+                    lock.withLock { queue.items.removeFirst(1) }
+                    ui?.event("手机端版本较旧，已跳过暂存文本", file: nil)
+                    continue
+                }
+                channel.timeout = 30
+                do {
+                    try channel.sendTextFrame(content)
+                    try channel.check()
+                    lock.withLock { queue.items.removeFirst(1) }
+                    ui?.textEvent("已发送文本", text: content)
+                } catch {
+                    if error is PeerRejectedError {
+                        lock.withLock { queue.items.removeFirst(1) }
+                        ui?.event("发送文本失败  ·  \(error.localizedDescription)", file: nil)
                     }
                     return
                 }
             }
         }
-        while true {
-            let result = box.wake.wait(timeout: .now() + 20)
-            let next: (Bool, Outbound?) = lock.withLock {
-                guard outboxes[phoneId] === box, !box.connectionFailed else { return (false, nil) }
-                return (true, result == .success && !box.items.isEmpty ? box.items.removeFirst() : nil)
+    }
+
+    private func rejectBatch(_ task: SendTask, box: Outbox, phoneId: String, error: Error) {
+        let rejected = lock.withLock { () -> [SendTask] in
+            guard outboxes[phoneId]?.queue === box.queue else { return [] }
+            var failed = [SendTask]()
+            for item in box.queue.items {
+                guard case .file(let file) = item, file.batchID == task.batchID else { break }
+                failed.append(file)
             }
-            guard next.0 else { return }
-            if let item = next.1 {
-                switch item {
-                case .file(let task):
-                    let url = task.url
-                    let meter = TransferMeter(sending: true, batch: task.batch, ui: ui)
-                    channel.timeout = 60
-                    do {
-                        try FileTransfer(channel: channel, meter: meter).send(url, metadata: batches ? task.batch : nil)
-                        task.cleanup()
-                        meter.finish(true)
-                        ui?.event("已发送", file: task.sourceURL)
-                    } catch {
-                        meter.finish(false)
-                        if lock.withLock({ box.userCancelled }) {
-                            task.cleanup()
-                        } else if error is PeerRejectedError {
-                            peerRejectedCurrent = task
-                            ui?.event("发送失败  ·  \(url.lastPathComponent)  \(error.localizedDescription)", file: nil)
-                        } else {
-                            requeueCurrent = .file(task)
-                        }
-                        return
-                    }
-                case .text(let content):
-                    channel.timeout = 30
-                    do {
-                        try channel.sendTextFrame(content)
-                        try channel.check()
-                        ui?.textEvent("已发送文本", text: content)
-                    } catch {
-                        if !lock.withLock({ box.userCancelled }) {
-                            if error is PeerRejectedError {
-                                ui?.event("发送文本失败  ·  \(error.localizedDescription)", file: nil)
-                            } else {
-                                requeueCurrent = .text(content)
-                            }
-                        }
-                        return
-                    }
-                }
-            } else {
-                channel.timeout = 10
-                try channel.reply(Wire.ping)
-                try channel.check()
-            }
+            box.queue.items.removeFirst(failed.count)
+            return failed
         }
+        guard !rejected.isEmpty else { return }
+        rejected.forEach { $0.cleanup() }
+        ui?.event("发送失败  ·  \(task.url.lastPathComponent)  \(error.localizedDescription)", file: nil)
+        ui?.failedBatch(rejected.map(\.sourceURL), phoneId: phoneId)
+    }
+
+    private func finishWatch(_ box: Outbox, phoneId: String) {
+        let queue = box.queue
+        let (cleanup, count) = lock.withLock { () -> ([Outbound], Int) in
+            // A replacement inherits the live queue, including any prepared ZIPs.
+            if let current = outboxes[phoneId], current !== box, current.queue === queue {
+                return ([], 0)
+            }
+            let items = queue.items
+            queue.items.removeAll()
+            // Cancellation/removal detaches the entire queue. Never resurrect it.
+            guard outboxes[phoneId] === box else { return (items, 0) }
+            outboxes[phoneId] = nil
+            let pending = queue.staged + Self.coalesceToPending(items)
+            if !pending.isEmpty { pendingQueues[phoneId] = pending }
+            return (items, pending.reduce(0) { $0 + $1.itemCount })
+        }
+        cleanup.forEach { $0.cleanup() }
+        if count > 0 {
+            ui?.event("连接已断开，已将 \(count) 个项目转入待发队列，手机上线后自动续发", file: nil)
+        }
+        ui?.stateChanged()
     }
 }

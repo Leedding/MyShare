@@ -3,8 +3,10 @@ import UIKit
 
 struct ContentView: View {
     @ObservedObject var client: ShareClient
+    @ObservedObject var host: PhoneHost
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var hostModeTab = false
     @State private var pairIPInput = ""
     @State private var pairStatus = "首次配对后，文件与文本将自动接收。"
     @State private var pairBusy = false
@@ -12,21 +14,34 @@ struct ContentView: View {
 
     @State private var showDocPicker = false
     @State private var showMediaPicker = false
+    @State private var pickerTargetsHost = false
+    @State private var pickerTargetHostId: String?
     @State private var previewTarget: IdentifiableURL?
     @State private var shareTarget: IdentifiableURL?
 
     @State private var showTextComposer = false
+    @State private var textComposerTargetsHost = false
+    @State private var textComposerTargetHostId: String?
     @State private var showClearConfirm = false
     @State private var showUpdateIP = false
     @State private var showDevices = false
     @State private var showAddDevice = false
+    @State private var showHostDevices = false
+    @State private var showHostRevokeConfirm = false
     @State private var renameTarget: MacPeer?
     @State private var removeTarget: MacPeer?
+    @State private var removeHostTarget: HostDeviceSnapshot?
 
     private var palette: Palette { Palette(colorScheme: colorScheme) }
     private var paired: Bool { client.activeDevice != nil }
 
     private var badgeInfo: (String, Color) {
+        if hostModeTab {
+            if !host.running { return ("接收端未开", palette.muted) }
+            if host.online { return ("对方已连", palette.green) }
+            if host.pairingRemaining > 0 { return ("配对中 \(host.pairingRemaining)s", palette.orange) }
+            return ("等待连接", palette.blue)
+        }
         if !paired { return ("未配对", palette.muted) }
         if client.online { return ("已连接", palette.green) }
         if client.waitingForWiFi { return ("待连Wi-Fi", palette.orange) }
@@ -35,19 +50,31 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
+        let showLogCard = hostModeTab || paired || !client.history.isEmpty
+
+        return ZStack {
             palette.bg.edgesIgnoringSafeArea(.all)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerView
+                    modeSwitcher
 
-                    if !paired {
+                    if hostModeTab {
+                        hostMainCard
+                    } else if !paired {
                         unpairedCard
-                        secondaryActionButton(title: "打开接收目录", action: openReceiveFolder)
                     } else {
                         pairedMainCard
+                    }
+
+                    if showLogCard {
                         historyCard
+                    } else {
+                        secondaryActionButton(title: "打开接收目录", action: openReceiveFolder)
+                    }
+
+                    if !hostModeTab && paired {
                         removeActiveLink
                     }
                 }
@@ -76,11 +103,16 @@ struct ContentView: View {
             if showTextComposer {
                 TextComposerModal(
                     palette: palette,
-                    online: client.online,
+                    titleText: textComposerTargetsHost ? "发送文本给对方手机" : "发送文本给对方",
+                    online: textComposerTargetsHost ? host.online : client.online,
                     onCancel: { showTextComposer = false },
                     onSend: { text in
                         showTextComposer = false
-                        client.sendText(text)
+                        if textComposerTargetsHost {
+                            host.sendText(text, targetPhoneId: textComposerTargetHostId)
+                        } else {
+                            client.sendText(text)
+                        }
                     },
                     onToast: { client.showToast($0) }
                 )
@@ -147,6 +179,58 @@ struct ContentView: View {
                 )
             }
 
+            if showHostDevices {
+                HostDevicesModal(
+                    palette: palette,
+                    devices: host.devices,
+                    onClose: { showHostDevices = false },
+                    onSelect: { device in
+                        showHostDevices = false
+                        if !device.active { host.selectPhone(device.id) }
+                    },
+                    onRemove: { device in
+                        showHostDevices = false
+                        removeHostTarget = device
+                    },
+                    onRevokeAll: {
+                        showHostDevices = false
+                        showHostRevokeConfirm = true
+                    }
+                )
+            }
+
+            if showHostRevokeConfirm {
+                ConfirmModal(
+                    palette: palette,
+                    systemIcon: "trash.fill",
+                    title: "清空已配对手机？",
+                    message: "将移除本机接收端白名单中的所有手机并断开连接，后续需重新配对。",
+                    confirmText: "确认清空",
+                    destructive: true,
+                    onCancel: { showHostRevokeConfirm = false },
+                    onConfirm: {
+                        showHostRevokeConfirm = false
+                        host.revokeAll()
+                    }
+                )
+            }
+
+            if let target = removeHostTarget {
+                ConfirmModal(
+                    palette: palette,
+                    systemIcon: "trash.fill",
+                    title: "移除「\(target.name)」？",
+                    message: "将从本机接收端白名单移除该手机并立即断开传输。",
+                    confirmText: "确认移除",
+                    destructive: true,
+                    onCancel: { removeHostTarget = nil },
+                    onConfirm: {
+                        removeHostTarget = nil
+                        host.removePhone(target.id)
+                    }
+                )
+            }
+
             if let target = renameTarget {
                 RenameDeviceModal(
                     palette: palette,
@@ -165,7 +249,7 @@ struct ContentView: View {
                     palette: palette,
                     systemIcon: "link",
                     title: multiple ? "移除「\(target.name)」？" : "解除配对？",
-                    message: "当前传输将中断。重新配对前，请在 Mac 端也移除对应设备。",
+                    message: "当前传输将中断。重新配对前，请在对方设备也移除对应记录。",
                     confirmText: "确认解除",
                     destructive: true,
                     onCancel: { removeTarget = nil },
@@ -183,15 +267,36 @@ struct ContentView: View {
             if let verifyReq = client.verificationRequest {
                 PairVerificationModal(palette: palette, request: verifyReq)
             }
+
+            if let hostReq = host.approvalRequest {
+                HostApprovalModal(palette: palette, request: hostReq)
+            }
+
+            if let shareReq = client.externalShareRequest {
+                ShareTargetPickerModal(
+                    palette: palette,
+                    request: shareReq,
+                    onSelect: { client.confirmExternalShare(target: $0) },
+                    onCancel: { client.cancelExternalShare() }
+                )
+            }
         }
         .sheet(isPresented: $showDocPicker) {
             DocumentPickerView { urls in
-                client.sendFiles(urls, cleanupOnDone: true)
+                if pickerTargetsHost {
+                    host.sendFiles(urls, cleanupOnDone: true, targetPhoneId: pickerTargetHostId)
+                } else {
+                    client.sendFiles(urls, cleanupOnDone: true)
+                }
             }
         }
         .sheet(isPresented: $showMediaPicker) {
             MediaPickerView { urls in
-                client.sendFiles(urls, cleanupOnDone: true)
+                if pickerTargetsHost {
+                    host.sendFiles(urls, cleanupOnDone: true, targetPhoneId: pickerTargetHostId)
+                } else {
+                    client.sendFiles(urls, cleanupOnDone: true)
+                }
             }
         }
         .sheet(item: $previewTarget) { target in
@@ -202,7 +307,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Header & Mode Switcher
 
     private var headerView: some View {
         let info = badgeInfo
@@ -228,6 +333,40 @@ struct ContentView: View {
         }
     }
 
+    private var modeSwitcher: some View {
+        HStack(spacing: 4) {
+            switcherTab(title: "连接设备", selected: !hostModeTab) {
+                hostModeTab = false
+                client.preferHostTab = false
+            }
+            switcherTab(title: "本机接收端", selected: hostModeTab) {
+                hostModeTab = true
+                client.preferHostTab = true
+            }
+        }
+        .padding(4)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(palette.card)
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border, lineWidth: 1))
+        )
+    }
+
+    private func switcherTab(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(selected ? .white : palette.muted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(selected ? palette.blue : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var appLogoView: some View {
         Group {
             if let path = Bundle.main.path(forResource: "AppIcon60x60@3x", ofType: "png"),
@@ -249,21 +388,231 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Phone Host Card (Phone-to-Phone Direct Transfer)
+
+    private var hostMainCard: some View {
+        let hasPaired = !host.devices.isEmpty
+        let titleText: String = {
+            if !host.running { return "本机接收端（手机互传）" }
+            if host.online, let name = host.activeName { return "\(name) 已连接" }
+            if let name = host.activeName { return "等待 \(name) 连接" }
+            return "本机接收端已开启"
+        }()
+        let hintText: String = {
+            if !host.running {
+                return "开启后，其他 Android 或 iOS 手机可局域网直连本机，双向互传文件与文本。"
+            }
+            if host.online {
+                return "对方手机已直连本机，可直接互发文件与文本。"
+            }
+            if hasPaired {
+                return "对方接入同一局域网后会自动重连，当前发送将自动暂存。"
+            }
+            return "点击下方「允许新设备配对」，在另一部手机点击「查找并配对」即可。"
+        }()
+
+        return cardContainer {
+            HStack(alignment: .center, spacing: 8) {
+                Text(titleText)
+                    .font(.system(size: 20.5, weight: .bold))
+                    .foregroundColor(palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if host.running && hasPaired {
+                    Button(action: { showHostDevices = true }) {
+                        Text("已配对 (\(host.devices.count))")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(palette.blue)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.secondaryBg))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(hintText)
+                .font(.system(size: 13.5))
+                .foregroundColor(palette.muted)
+                .lineSpacing(3)
+                .padding(.top, 6)
+
+            if host.running {
+                // Local LAN IP display + copy button
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机局域网 IP")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(palette.muted)
+                        Text(host.addresses.isEmpty ? "未检测到 Wi-Fi 局域网地址" : host.addresses.joined(separator: "  /  "))
+                            .font(.system(size: 14.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(palette.ink)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: {
+                        if let ip = host.addresses.first {
+                            UIPasteboard.general.string = ip
+                            client.showToast("已复制本机 IP：\(ip)")
+                        } else {
+                            client.showToast("当前未获取到局域网 IP")
+                        }
+                    }) {
+                        Text("复制 IP")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(palette.blue)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.secondaryBg))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(palette.inputBg)
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1))
+                )
+                .padding(.top, 12)
+
+                if hasPaired {
+                    HStack(spacing: 10) {
+                        Button(action: {
+                            pickerTargetsHost = true
+                            pickerTargetHostId = host.activeId
+                            showDocPicker = true
+                        }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("选文件发给对方")
+                                    .font(.system(size: 15, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(palette.blue))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: {
+                            pickerTargetsHost = true
+                            pickerTargetHostId = host.activeId
+                            showMediaPicker = true
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "photo.on.rectangle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("相册")
+                                    .font(.system(size: 15, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .frame(height: 50)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(palette.blue.opacity(0.88)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 12)
+
+                    HStack(spacing: 12) {
+                        compactSecondaryButton(title: "发剪贴板", action: { sendClipboard(toHost: true) })
+                        compactSecondaryButton(title: "发文本…", action: {
+                            textComposerTargetsHost = true
+                            textComposerTargetHostId = host.activeId
+                            showTextComposer = true
+                        })
+                    }
+                    .padding(.top, 10)
+
+                    if host.pendingCount > 0 {
+                        HStack(spacing: 8) {
+                            Text("待发队列：\(host.pendingCount) 个项目（对方上线后自动发送）")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(palette.ink)
+                            Spacer()
+                            Button(action: { host.clearPendingQueue() }) {
+                                Text("清空")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundColor(palette.blue)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(palette.blue.opacity(palette.dark ? 0.16 : 0.08))
+                        )
+                        .padding(.top, 10)
+                    }
+                }
+
+                // Pairing window button
+                let pairingOpen = host.pairingRemaining > 0
+                let pairPrimary = !hasPaired
+                Button(action: { host.setPairing(!pairingOpen) }) {
+                    Text(pairingOpen
+                         ? "允许配对中（\(host.pairingRemaining)s）· 点击关闭"
+                         : (hasPaired ? "允许新设备配对" : "允许新设备配对（120 秒）"))
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundColor((pairingOpen || pairPrimary) ? .white : palette.blue)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(pairingOpen ? palette.orange : (pairPrimary ? palette.blue : palette.secondaryBg))
+                        )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 12)
+
+                // Stop host button
+                Button(action: { client.toggleHost() }) {
+                    Text("关闭本机接收端")
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundColor(palette.danger)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(palette.cancelBg))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 12)
+            } else {
+                Button(action: { client.toggleHost() }) {
+                    Text("开启本机接收端")
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(palette.blue))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 14)
+            }
+        }
+    }
+
     // MARK: - Unpaired Card
 
     private var unpairedCard: some View {
         cardContainer {
-            Text("连接你的 Mac")
+            Text("连接电脑或手机")
                 .font(.system(size: 22, weight: .bold))
                 .foregroundColor(palette.ink)
 
-            Text("两台设备接入同一局域网，在 Mac 上打开 MyShare，点击「开始配对」。")
+            Text("两台设备接入同一局域网，在对方 Mac 或开启「本机接收端」的手机上点击允许配对。")
                 .font(.system(size: 14.5))
                 .foregroundColor(palette.muted)
                 .lineSpacing(3)
                 .padding(.top, 8)
 
-            TextField("留空自动查找，或输入 Mac IP", text: $pairIPInput)
+            TextField("留空自动查找，或输入对方 IP", text: $pairIPInput)
                 .font(.system(size: 15.5, design: .monospaced))
                 .foregroundColor(palette.ink)
                 .keyboardType(.decimalPad)
@@ -317,7 +666,7 @@ struct ContentView: View {
     // MARK: - Paired Main Card
 
     private var pairedMainCard: some View {
-        let activeName = client.activeDevice?.name ?? "Mac"
+        let activeName = client.activeDevice?.name ?? "设备"
         let activeIP = client.activeDevice?.ip ?? ""
         let headlineText: String = {
             if client.online { return "\(activeName) 已连接" }
@@ -328,8 +677,8 @@ struct ContentView: View {
         let hintText: String = {
             if client.online { return "已配对  ·  \(activeIP)" }
             if client.waitingForWiFi { return "当前未连接 Wi-Fi，连上局域网后将自动重连" }
-            if client.serviceActive { return "请保持 Mac 端运行，并接入同一局域网" }
-            return "开启接收后，Mac 可直接发送文件与文本"
+            if client.serviceActive { return "请保持对方设备运行，并接入同一局域网" }
+            return "开启接收后，对方设备可直接发送文件与文本"
         }()
 
         return cardContainer {
@@ -359,11 +708,14 @@ struct ContentView: View {
 
             // Primary send buttons (Files + Photos/Videos)
             HStack(spacing: 10) {
-                Button(action: { showDocPicker = true }) {
+                Button(action: {
+                    pickerTargetsHost = false
+                    showDocPicker = true
+                }) {
                     HStack(spacing: 6) {
                         Image(systemName: "doc.fill")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("选文件发到 Mac")
+                        Text("选文件发给对方")
                             .font(.system(size: 15, weight: .bold))
                     }
                     .foregroundColor(.white)
@@ -373,7 +725,10 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button(action: { showMediaPicker = true }) {
+                Button(action: {
+                    pickerTargetsHost = false
+                    showMediaPicker = true
+                }) {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.on.rectangle")
                             .font(.system(size: 14, weight: .semibold))
@@ -391,15 +746,18 @@ struct ContentView: View {
 
             // Clipboard & text composer row
             HStack(spacing: 12) {
-                compactSecondaryButton(title: "发剪贴板", action: sendClipboard)
-                compactSecondaryButton(title: "发文本…", action: { showTextComposer = true })
+                compactSecondaryButton(title: "发剪贴板", action: { sendClipboard(toHost: false) })
+                compactSecondaryButton(title: "发文本…", action: {
+                    textComposerTargetsHost = false
+                    showTextComposer = true
+                })
             }
             .padding(.top, 10)
 
             // Pending queue banner
             if client.pendingCount > 0 {
                 HStack(spacing: 8) {
-                    Text("待发队列：\(client.pendingCount) 个项目（Mac 上线后自动发送）")
+                    Text("待发队列：\(client.pendingCount) 个项目（对方上线后自动发送）")
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.ink)
                     Spacer()
@@ -429,7 +787,7 @@ struct ContentView: View {
 
             if !client.online {
                 Button(action: { showUpdateIP = true }) {
-                    Text("更新 Mac 地址")
+                    Text("更新设备地址")
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundColor(palette.blue)
                         .padding(.top, 12)
@@ -602,7 +960,7 @@ struct ContentView: View {
             Button(action: {
                 if let active = client.activeDevice { removeTarget = active }
             }) {
-                Text(client.devices.count > 1 ? "移除当前 Mac" : "解除配对")
+                Text(client.devices.count > 1 ? "移除当前设备" : "解除配对")
                     .font(.system(size: 14.5, weight: .bold))
                     .foregroundColor(palette.danger)
                     .padding(.vertical, 8)
@@ -656,13 +1014,18 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private func sendClipboard() {
+    private func sendClipboard(toHost: Bool) {
+        let pinnedHostId = toHost ? host.activeId : nil
         guard let text = UIPasteboard.general.string,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             client.showToast("剪贴板里暂无文本")
             return
         }
-        client.sendText(text)
+        if toHost {
+            host.sendText(text, targetPhoneId: pinnedHostId)
+        } else {
+            client.sendText(text)
+        }
     }
 
     private func openReceiveFolder() {

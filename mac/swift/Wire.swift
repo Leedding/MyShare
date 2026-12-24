@@ -10,6 +10,23 @@ enum Wire {
     static let watchV2: UInt8 = 11, uploadText: UInt8 = 12, text: UInt8 = 13
     static let block = 65536
     static let maxTextBytes = 1_048_576
+    static let minFreeSpaceBytes: Int64 = 1_073_741_824 // 1 GiB
+
+    static func hasEnoughSpace(at folder: URL, requiredBytes: Int64) -> Bool {
+        let avail: Int64?
+        if let vals = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+            avail = important
+        } else if let vals = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+                  let regular = vals.volumeAvailableCapacity {
+            avail = Int64(regular)
+        } else {
+            avail = nil
+        }
+        guard let available = avail else { return true }
+        guard available >= minFreeSpaceBytes else { return false }
+        return (available - minFreeSpaceBytes) >= max(Int64(0), requiredBytes)
+    }
 
     // Java DataOutputStream.writeUTF uses modified UTF-8 over UTF-16 code units.
     // Supplementary characters such as emoji occupy two 3-byte sequences.
@@ -93,7 +110,23 @@ final class Channel {
     func reply(_ byte: UInt8) throws { try send(Data([byte])) }
     func check() throws {
         let result: UInt8 = try readNumber()
-        guard result == Wire.ok else { throw PeerRejectedError("手机未确认保存，请检查空间和目录权限") }
+        guard result == Wire.ok else { throw PeerRejectedError("手机未确认保存，请检查可用空间（需保留 1 GB 以上）和目录权限") }
+    }
+    func probeEarlyRejection() -> PeerRejectedError? {
+        if let first = buffered.first {
+            if first != Wire.ok { return PeerRejectedError("手机未确认保存，请检查可用空间（需保留 1 GB 以上）和目录权限") }
+            return nil
+        }
+        let gate = DispatchSemaphore(value: 0)
+        var byte: UInt8?
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { data, _, _, _ in
+            if let data, let first = data.first { byte = first }
+            gate.signal()
+        }
+        guard gate.wait(timeout: .now() + .milliseconds(250)) == .success, let code = byte, code != Wire.ok else {
+            return nil
+        }
+        return PeerRejectedError("手机未确认保存，请检查可用空间（需保留 1 GB 以上）和目录权限")
     }
     func read(_ count: Int) throws -> Data {
         while buffered.count < count {
@@ -165,29 +198,40 @@ struct FileTransfer {
         meter.update(name, 0, total, .moving)
         frame.put(total)
         var done: Int64 = 0
-        while let block = try input.read(upToCount: Wire.block), !block.isEmpty {
-            frame.put(UInt32(block.count))
-            frame += block
+        do {
+            while let block = try input.read(upToCount: Wire.block), !block.isEmpty {
+                frame.put(UInt32(block.count))
+                frame += block
+                try channel.send(frame)
+                frame.removeAll(keepingCapacity: true)
+                done += Int64(block.count)
+                meter.update(name, done, total, .moving)
+            }
+            frame.put(UInt32(0))
             try channel.send(frame)
-            frame.removeAll(keepingCapacity: true)
-            done += Int64(block.count)
-            meter.update(name, done, total, .moving)
+        } catch {
+            if let rejected = channel.probeEarlyRejection() { throw rejected }
+            throw error
         }
-        frame.put(UInt32(0))
-        try channel.send(frame)
         meter.update(name, done, total, .saving)
         try channel.check()
     }
 
-    func receive(in folder: URL, isAuthorized: () -> Bool = { true }) throws -> URL {
+    func receive(in folder: URL, batch: Batch = .single, isAuthorized: () -> Bool = { true }) throws -> URL {
         let name = safeName(try channel.string())
         let total: Int64 = try channel.readNumber()
-        meter.update(name, 0, total, .moving)
+        let batchRemaining: Int64 = (batch.total >= 0 && batch.offset >= 0 && batch.total >= batch.offset)
+            ? (batch.total - batch.offset) : -1
+        let requiredBytes = max(batchRemaining, total)
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
             throw ShareError("接收目录不能是符号链接")
         }
+        guard Wire.hasEnoughSpace(at: folder, requiredBytes: requiredBytes) else {
+            throw ShareError("本机可用存储空间不足（需预留 1 GB 以上）")
+        }
+        meter.update(name, 0, total, .moving)
         let temp = folder.appendingPathComponent(".myshare-\(UUID().uuidString).part")
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw ShareError("无法在下载目录创建文件") }

@@ -31,7 +31,7 @@ struct MyShareApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(client: client)
+            ContentView(client: client, host: client.host)
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
@@ -62,7 +62,7 @@ struct MyShareApp: App {
             let dest = stagingSub.appendingPathComponent(WireProtocol.safeName(url.lastPathComponent))
             do {
                 try FileManager.default.copyItem(at: url, to: dest)
-                client.sendFiles([dest], cleanupOnDone: true)
+                client.handleExternalShare(files: [dest], text: nil, cleanupOnDone: true)
             } catch {
                 client.showToast("无法读取传入的文件")
             }
@@ -82,6 +82,8 @@ struct MyShareApp: App {
             let texts: [String]
         }
         let manifests = files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var allFiles = [URL]()
+        var allTexts = [String]()
         for manifest in manifests {
             defer { try? FileManager.default.removeItem(at: manifest) }
             guard let data = try? Data(contentsOf: manifest),
@@ -90,13 +92,15 @@ struct MyShareApp: App {
             }
             let fileURLs = payload.files.map { URL(fileURLWithPath: $0) }
                 .filter { FileManager.default.fileExists(atPath: $0.path) }
-            if !fileURLs.isEmpty {
-                client.sendFiles(fileURLs, cleanupOnDone: true)
-            }
+            allFiles.append(contentsOf: fileURLs)
             let combined = payload.texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !combined.isEmpty {
-                client.sendText(combined)
+                allTexts.append(combined)
             }
+        }
+        let mergedText = allTexts.isEmpty ? nil : allTexts.joined(separator: "\n")
+        if !allFiles.isEmpty || mergedText != nil {
+            client.handleExternalShare(files: allFiles, text: mergedText, cleanupOnDone: true)
         }
     }
 }

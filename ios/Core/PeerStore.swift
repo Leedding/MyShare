@@ -17,14 +17,34 @@ struct MacPeer: Codable, Identifiable, Equatable {
 
     static func defaultName(ip: String) -> String {
         let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "我的 Mac" : "Mac (\(trimmed))"
+        return trimmed.isEmpty ? "我的设备" : "设备 (\(trimmed))"
     }
 }
 
 private struct PeerStorePayload: Codable {
     var activePin: String?
     var enabled: Bool
+    var hostEnabled: Bool
     var devices: [MacPeer]
+
+    enum CodingKeys: String, CodingKey {
+        case activePin, enabled, hostEnabled, devices
+    }
+
+    init(activePin: String?, enabled: Bool, hostEnabled: Bool = false, devices: [MacPeer]) {
+        self.activePin = activePin
+        self.enabled = enabled
+        self.hostEnabled = hostEnabled
+        self.devices = devices
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activePin = try c.decodeIfPresent(String.self, forKey: .activePin)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.hostEnabled = try c.decodeIfPresent(Bool.self, forKey: .hostEnabled) ?? false
+        self.devices = try c.decodeIfPresent([MacPeer].self, forKey: .devices) ?? []
+    }
 }
 
 final class PeerStore {
@@ -60,7 +80,7 @@ final class PeerStore {
     }
 
     var activeName: String {
-        active?.name ?? "Mac"
+        active?.name ?? "设备"
     }
 
     var activeIP: String {
@@ -76,6 +96,16 @@ final class PeerStore {
         set {
             lock.synced {
                 payload.enabled = newValue
+                saveLocked()
+            }
+        }
+    }
+
+    var hostEnabled: Bool {
+        get { lock.synced { payload.hostEnabled } }
+        set {
+            lock.synced {
+                payload.hostEnabled = newValue
                 saveLocked()
             }
         }

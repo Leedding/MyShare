@@ -8,6 +8,31 @@ struct PairVerificationRequest: Identifiable {
     let respond: (Bool) -> Void
 }
 
+struct ShareTargetOption: Identifiable, Equatable {
+    var id: String { (isHost ? "host:" : "client:") + targetId }
+    let isHost: Bool
+    let targetId: String
+    let name: String
+    let subtitle: String
+    let online: Bool
+    let active: Bool
+}
+
+struct ExternalShareRequest: Identifiable {
+    let id = UUID()
+    let files: [URL]
+    let text: String?
+    let cleanupOnDone: Bool
+    let targets: [ShareTargetOption]
+
+    var summary: String {
+        let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if !files.isEmpty && hasText { return "\(files.count) 个文件 + 文本" }
+        if !files.isEmpty { return "\(files.count) 个文件" }
+        return "1 段文本"
+    }
+}
+
 final class ShareClient: ObservableObject {
     static let maxPendingUploads = 500
 
@@ -30,9 +55,13 @@ final class ShareClient: ObservableObject {
     @Published private(set) var pendingCount: Int = 0
     @Published var toastMessage: String?
     @Published var verificationRequest: PairVerificationRequest?
+    @Published var externalShareRequest: ExternalShareRequest?
+    var preferHostTab: Bool = false
 
     let store: PeerStore
     let historyStore: HistoryStore
+    let host: PhoneHost
+    let configDir: URL
     let receiveFolder: URL
     let port: UInt16
     let includeLoopback: Bool
@@ -60,8 +89,11 @@ final class ShareClient: ObservableObject {
     init(configDir: URL, receiveFolder: URL, port: UInt16 = WireProtocol.port,
          includeLoopback: Bool = false, deviceModelName: String = "iPhone",
          enableWiFiMonitor: Bool = true) {
+        self.configDir = configDir
         self.store = PeerStore(directory: configDir)
         self.historyStore = HistoryStore(directory: configDir)
+        self.host = PhoneHost(configDir: configDir, receiveFolder: receiveFolder,
+                              port: port, loopback: includeLoopback)
         self.receiveFolder = receiveFolder
         self.port = port
         self.includeLoopback = includeLoopback
@@ -75,16 +107,190 @@ final class ShareClient: ObservableObject {
         self.history = historyStore.snapshot()
         self.pendingCount = pendingCountLocked(for: store.activePin)
 
+        wireHostCallbacks()
+
         if enableWiFiMonitor {
             startWiFiMonitor()
         }
         if store.paired && store.enabled {
             startService()
         }
+        if store.hostEnabled {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? self.host.start()
+            }
+        }
+    }
+
+    private func wireHostCallbacks() {
+        host.onHistoryRecord = { [weak self] record in
+            self?.recordHistory(record)
+        }
+        host.onProgressUpdate = { [weak self] snapshot, outgoing in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if let snapshot {
+                    if outgoing { self.sending = snapshot } else { self.receiving = snapshot }
+                    if snapshot.stage == .complete {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            if outgoing, self.sending?.id == snapshot.id { self.sending = nil }
+                            if !outgoing, self.receiving?.id == snapshot.id { self.receiving = nil }
+                        }
+                    }
+                } else {
+                    if outgoing { self.sending = nil } else { self.receiving = nil }
+                }
+            }
+        }
+        host.onStatusMessage = { [weak self] msg in
+            self?.setLast(msg)
+        }
+        host.onToast = { [weak self] msg in
+            self?.showToast(msg)
+        }
+        host.onTransferActivityChanged = { [weak self] active in
+            guard let self else { return }
+            if active { self.beginTransferActivity() } else { self.endTransferActivity() }
+        }
+    }
+
+    func toggleHost() {
+        if host.running {
+            store.hostEnabled = false
+            host.stop()
+            showToast("已关闭本机接收端")
+        } else {
+            store.hostEnabled = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try self.host.start()
+                    self.showToast("本机接收端已开启")
+                } catch {
+                    self.store.hostEnabled = false
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // MARK: - External System Share Routing
+
+    func availableShareTargets(preferHost: Bool? = nil) -> [ShareTargetOption] {
+        let prefer = preferHost ?? preferHostTab
+        let activeClientPin = store.activePin
+        let currentConnectedPin = lock.synced { connectedPin }
+        var list = [ShareTargetOption]()
+        for dev in store.devices {
+            let isOnline = !currentConnectedPin.isEmpty && currentConnectedPin == dev.pin
+            let isActive = (dev.pin == activeClientPin)
+            let addr = dev.ip.isEmpty ? "自动发现" : dev.ip
+            let sub = "连接设备  ·  \(addr)  ·  " + (isOnline ? "在线" : "离线")
+            list.append(ShareTargetOption(
+                isHost: false, targetId: dev.pin, name: dev.name,
+                subtitle: sub, online: isOnline, active: isActive
+            ))
+        }
+        let hostSnap = host.currentDeviceSnapshots()
+        if hostSnap.running || store.hostEnabled {
+            for dev in hostSnap.devices {
+                let sub = "本机接收端  ·  " + (dev.online ? "在线" : (hostSnap.running ? "离线" : "启动中"))
+                list.append(ShareTargetOption(
+                    isHost: true, targetId: dev.id, name: dev.name,
+                    subtitle: sub, online: dev.online, active: dev.active
+                ))
+            }
+        }
+        list.sort { a, b in
+            if a.online != b.online { return a.online }
+            if a.isHost == prefer && b.isHost != prefer { return true }
+            if b.isHost == prefer && a.isHost != prefer { return false }
+            if a.active != b.active { return a.active }
+            return false
+        }
+        return list
+    }
+
+    func handleExternalShare(files: [URL], text: String?, cleanupOnDone: Bool = true) {
+        let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveText = (cleanText?.isEmpty ?? true) ? nil : text
+        guard !files.isEmpty || effectiveText != nil else { return }
+
+        let targets = availableShareTargets()
+        if targets.isEmpty {
+            if cleanupOnDone { files.forEach { Self.cleanupStagedFile($0) } }
+            showToast("请先配对电脑或手机后再发送")
+            return
+        }
+        if targets.count == 1 {
+            dispatchPayload(files: files, text: effectiveText, cleanupOnDone: cleanupOnDone, to: targets[0])
+            return
+        }
+        let req = ExternalShareRequest(files: files, text: effectiveText, cleanupOnDone: cleanupOnDone, targets: targets)
+        DispatchQueue.main.async {
+            if let old = self.externalShareRequest, old.cleanupOnDone {
+                old.files.forEach { Self.cleanupStagedFile($0) }
+            }
+            self.externalShareRequest = req
+        }
+    }
+
+    func confirmExternalShare(target: ShareTargetOption) {
+        guard let req = externalShareRequest else { return }
+        externalShareRequest = nil
+        dispatchPayload(files: req.files, text: req.text, cleanupOnDone: req.cleanupOnDone, to: target)
+    }
+
+    func cancelExternalShare() {
+        guard let req = externalShareRequest else { return }
+        externalShareRequest = nil
+        if req.cleanupOnDone {
+            req.files.forEach { Self.cleanupStagedFile($0) }
+        }
+    }
+
+    private func dispatchPayload(files: [URL], text: String?, cleanupOnDone: Bool, to target: ShareTargetOption) {
+        if target.isHost {
+            if !host.isRunningNow {
+                store.hostEnabled = true
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try self.host.start()
+                    } catch {
+                        self.showToast(error.localizedDescription)
+                    }
+                }
+            }
+            if !files.isEmpty {
+                host.sendFiles(files, cleanupOnDone: cleanupOnDone, targetPhoneId: target.targetId)
+            }
+            if let text {
+                host.sendText(text, targetPhoneId: target.targetId)
+            }
+        } else {
+            if !files.isEmpty {
+                sendFiles(files, cleanupOnDone: cleanupOnDone, targetPin: target.targetId)
+            }
+            if let text {
+                sendText(text, targetPin: target.targetId)
+            }
+        }
+        showToast("正在发送到 \(target.name)…")
     }
 
     deinit {
-        stopService(persistDisabled: false)
+        host.shutdownForDeinit()
+        let (oldWatch, oldUpload): (WireClient?, WireClient?) = lock.synced {
+            generation = 0
+            connectedPin = ""
+            let w = watchClient
+            let u = uploadClient
+            watchClient = nil
+            uploadClient = nil
+            retryWake.signal()
+            return (w, u)
+        }
+        oldWatch?.close()
+        oldUpload?.close()
         pathMonitor?.cancel()
     }
 
@@ -165,19 +371,41 @@ final class ShareClient: ObservableObject {
               completion: @escaping (Result<MacPeer, Error>) -> Void) {
         let trimmedIP = ipInput.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.main.async {
-            onStatus(trimmedIP.isEmpty ? "正在查找附近的 Mac…" : "正在连接…")
+            onStatus(trimmedIP.isEmpty ? "正在查找附近的设备…" : "正在连接…")
         }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let ip: String
+                let candidates: [String]
                 if trimmedIP.isEmpty {
-                    ip = try MacDiscovery.discover(port: self.port, expectedPin: "",
-                                                   includeLoopback: self.includeLoopback)
+                    candidates = try MacDiscovery.discoverCandidates(
+                        port: self.port,
+                        expectedPin: "",
+                        excludePin: self.host.pin,
+                        includeLoopback: self.includeLoopback
+                    )
                 } else {
-                    ip = try WireProtocol.validateAddress(trimmedIP)
+                    candidates = [try WireProtocol.validateAddress(trimmedIP)]
                 }
-                let wire = try WireClient.connect(host: ip, port: self.port,
-                                                  expectedPin: nil, mode: WireProtocol.pair, token: nil)
+
+                var connectedWire: WireClient?
+                var connectedIP = ""
+                var lastErr: Error?
+                for cand in candidates {
+                    do {
+                        connectedWire = try WireClient.connect(
+                            host: cand, port: self.port,
+                            expectedPin: nil, mode: WireProtocol.pair, token: nil
+                        )
+                        connectedIP = cand
+                        break
+                    } catch {
+                        lastErr = error
+                    }
+                }
+                guard let wire = connectedWire else {
+                    throw lastErr ?? ClientError("请先在对方设备上开启「允许新设备配对」")
+                }
+                let ip = connectedIP
                 defer { wire.close() }
                 wire.timeout = 90
                 try wire.writeUTF(self.deviceModelName)
@@ -193,7 +421,7 @@ final class ShareClient: ObservableObject {
                 var decided = false
 
                 DispatchQueue.main.async {
-                    onStatus("请在 Mac 和手机上核对配对码")
+                    onStatus("请在两端核对配对码")
                     self.verificationRequest = PairVerificationRequest(ip: ip, code: code) { choice in
                         let shouldSignal = decidedLock.synced { () -> Bool in
                             if decided { return false }
@@ -203,7 +431,7 @@ final class ShareClient: ObservableObject {
                         }
                         if shouldSignal {
                             self.verificationRequest = nil
-                            if choice { onStatus("等待 Mac 同意…") }
+                            if choice { onStatus("等待对方同意…") }
                             gate.signal()
                         }
                     }
@@ -251,10 +479,10 @@ final class ShareClient: ObservableObject {
 
     func updateActiveIP(_ rawIP: String) throws {
         let valid = try WireProtocol.validateAddress(rawIP)
-        guard let current = store.active else { throw ClientError("尚未配对 Mac") }
+        guard let current = store.active else { throw ClientError("尚未配对设备") }
         store.updateIP(pin: current.pin, ip: valid)
         restartService()
-        showToast("已更新 Mac 地址")
+        showToast("已更新设备地址")
     }
 
     func removeMac(pin: String) {
@@ -394,7 +622,7 @@ final class ShareClient: ObservableObject {
             return (items, items.reduce(0) { $0 + $1.count })
         }
         guard !staged.isEmpty else { return }
-        setLast("Mac 已上线，自动发送暂存的 \(total) 个项目")
+        setLast("对方已上线，自动发送暂存的 \(total) 个项目")
         publishState()
         for item in staged {
             if let text = item.text {
@@ -407,23 +635,24 @@ final class ShareClient: ObservableObject {
 
     // MARK: - Outbound API
 
-    func sendFiles(_ files: [URL], cleanupOnDone: Bool = false) {
+    func sendFiles(_ files: [URL], cleanupOnDone: Bool = false, targetPin explicitPin: String? = nil) {
         guard !files.isEmpty else { return }
-        let targetPin = store.activePin
+        let targetPin = (explicitPin?.isEmpty == false) ? explicitPin! : store.activePin
         guard !targetPin.isEmpty else {
-            showToast("请先完成 Mac 配对")
+            showToast("请先完成设备配对")
             return
         }
         if !serviceActive {
             store.enabled = true
             startService()
         }
+        let isNonActiveExplicit = (explicitPin?.isEmpty == false && explicitPin != store.activePin)
         let (isOnline, gen) = lock.synced { (connectedPin == targetPin && generation > 0, generation) }
-        if isOnline {
+        if isOnline || isNonActiveExplicit {
             uploadQueue.async { self.performSendBatch(targetPin: targetPin, files: files, cleanupOnDone: cleanupOnDone, generation: gen) }
         } else {
             if enqueuePending(pin: targetPin, files: files, text: nil, cleanupOnDone: cleanupOnDone) {
-                let msg = "Mac 暂未在线，已暂存 \(files.count) 个文件，上线后自动发送"
+                let msg = "对方暂未在线，已暂存 \(files.count) 个文件，上线后自动发送"
                 setLast(msg)
                 showToast(msg)
             } else {
@@ -435,7 +664,7 @@ final class ShareClient: ObservableObject {
         }
     }
 
-    func sendText(_ text: String) {
+    func sendText(_ text: String, targetPin explicitPin: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             showToast("发送内容不能为空")
@@ -445,21 +674,22 @@ final class ShareClient: ObservableObject {
             showToast("文本内容超过 1 MB 上限")
             return
         }
-        let targetPin = store.activePin
+        let targetPin = (explicitPin?.isEmpty == false) ? explicitPin! : store.activePin
         guard !targetPin.isEmpty else {
-            showToast("请先完成 Mac 配对")
+            showToast("请先完成设备配对")
             return
         }
         if !serviceActive {
             store.enabled = true
             startService()
         }
+        let isNonActiveExplicit = (explicitPin?.isEmpty == false && explicitPin != store.activePin)
         let (isOnline, gen) = lock.synced { (connectedPin == targetPin && generation > 0, generation) }
-        if isOnline {
+        if isOnline || isNonActiveExplicit {
             uploadQueue.async { self.performSendText(targetPin: targetPin, text: text, generation: gen) }
         } else {
             if enqueuePending(pin: targetPin, files: nil, text: text) {
-                let msg = "Mac 暂未在线，已暂存文本，上线后自动发送"
+                let msg = "对方暂未在线，已暂存文本，上线后自动发送"
                 setLast(msg)
                 showToast(msg)
             } else {
@@ -478,6 +708,7 @@ final class ShareClient: ObservableObject {
         DispatchQueue.main.async { self.sending = nil }
         setLast("已取消发送")
         target?.close()
+        host.cancelSending()
     }
 
     func cancelReceiving() {
@@ -488,6 +719,7 @@ final class ShareClient: ObservableObject {
         DispatchQueue.main.async { self.receiving = nil }
         setLast("已取消接收")
         target?.close()
+        host.cancelReceiving()
     }
 
     func clearHistory() {
@@ -502,12 +734,14 @@ final class ShareClient: ObservableObject {
 
     private func connectPeer(pin: String, mode: UInt8) throws -> WireClient {
         guard let peer = store.byPin(pin) else {
-            throw ClientError("目标 Mac 已不在白名单中")
+            throw ClientError("目标设备已不在白名单中")
         }
         do {
             return try WireClient.connect(host: peer.ip, port: port, expectedPin: peer.pin, mode: mode, token: peer.token)
         } catch let firstErr {
-            let discovered = try? MacDiscovery.discover(port: port, expectedPin: peer.pin, includeLoopback: includeLoopback)
+            let discovered = try? MacDiscovery.discover(
+                port: port, expectedPin: peer.pin, excludePin: host.pin, includeLoopback: includeLoopback
+            )
             guard let next = discovered, next != peer.ip else { throw firstErr }
             let wire = try WireClient.connect(host: next, port: port, expectedPin: peer.pin, mode: mode, token: peer.token)
             store.updateIP(pin: peer.pin, ip: next)
@@ -575,7 +809,7 @@ final class ShareClient: ObservableObject {
                         let meter = ClientTransferMeter(outgoing: false, batch: batch, name: "") { [weak self] snap in
                             self?.publishTransfer(snap, generation: gen)
                         }
-                        let saved = try wire.receiveFile(in: receiveFolder, progress: meter)
+                        let saved = try wire.receiveFile(in: receiveFolder, batch: batch, progress: meter)
                         guard lock.synced({ generation == gen }) else { return }
                         let suffix = batch.count > 1 ? "  (\(batch.index)/\(batch.count))" : ""
                         setLast("已接收  ·  \(saved.name)\(suffix)")
@@ -650,13 +884,13 @@ final class ShareClient: ObservableObject {
                 sending: true, isText: true, title: preview,
                 meta: "\(text.count) 字", textContent: text
             ))
-            showToast("文本已发送到 Mac")
+            showToast("文本已发送")
         } catch {
             let isDrop = (error as? ClientError)?.isNetworkDrop ?? true
             let stillOnline = lock.synced { connectedPin == targetPin && generation == gen }
             if !stillOnline && isDrop && store.byPin(targetPin) != nil {
                 if enqueuePending(pin: targetPin, files: nil, text: text, front: true) {
-                    setLast("Mac 暂未在线，已暂存文本，上线后自动发送")
+                    setLast("对方暂未在线，已暂存文本，上线后自动发送")
                 } else {
                     let msg = "待发队列已满（上限 \(Self.maxPendingUploads) 个项目），未入队"
                     setLast(msg)
@@ -728,11 +962,22 @@ final class ShareClient: ObservableObject {
                 lastError = error.localizedDescription
                 failed += 1
                 let isDrop = (error as? ClientError)?.isNetworkDrop ?? true
+                if !isDrop {
+                    let remainingCount = files.count - index - 1
+                    if cleanupOnDone {
+                        for k in index..<files.count { Self.cleanupStagedFile(files[k]) }
+                    }
+                    let suffix = remainingCount > 0 ? "（已中止同批其余 \(remainingCount) 个文件）" : ""
+                    let msg = "发送失败  ·  \(file.lastPathComponent)  \(lastError)\(suffix)"
+                    setLast(msg)
+                    showToast(msg)
+                    return
+                }
                 let stillOnline = lock.synced { connectedPin == targetPin && generation == gen }
                 if !stillOnline && isDrop && store.byPin(targetPin) != nil {
                     let remaining = Array(files[index...])
                     if enqueuePending(pin: targetPin, files: remaining, text: nil, cleanupOnDone: cleanupOnDone, front: true) {
-                        setLast("Mac 暂未在线，剩余 \(remaining.count) 个文件已暂存，上线后自动续发")
+                        setLast("对方暂未在线，剩余 \(remaining.count) 个文件已暂存，上线后自动续发")
                     } else {
                         let msg = "待发队列已满（上限 \(Self.maxPendingUploads) 个项目），剩余 \(remaining.count) 个文件未入队"
                         setLast(msg)

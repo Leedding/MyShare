@@ -199,6 +199,104 @@ public final class Integration {
         }
         System.out.println("OFFLINE QUEUE AND AUTO-RESUME PASSED");
     }
+    private Wire watchPhone() throws Exception {
+        Wire w=Wire.connect(IP,pin,Wire.WATCH_V2,token);
+        w.timeout(5000);
+        return w;
+    }
+
+    private void queueText(String text) throws IOException {
+        server.request("text "+Base64.getEncoder().encodeToString(text.getBytes(UTF_8)));
+    }
+
+    private void expectText(Wire w,String expected) throws IOException {
+        check(w.in.readUnsignedByte()==Wire.TEXT && expected.equals(w.receiveText()),"expected text: "+expected);
+        check(expected.equals(new String(Base64.getDecoder().decode(server.request("sentText")),UTF_8)),
+                "unexpected or missing text completion: "+expected);
+    }
+
+    private void readWithoutAck(Wire w,Path file,int index,int count) throws IOException {
+        check(w.in.readUnsignedByte()==Wire.FILE,"expected file "+file);
+        Wire.Batch batch=w.readBatch();
+        check(batch.index==index && batch.count==count,"original batch boundary lost");
+        check(w.in.readUTF().equals(file.getFileName().toString()),"unexpected file");
+        check(w.in.readLong()==Files.size(file),"unexpected size");
+        for(int n;(n=w.in.readInt())!=0;) w.in.skipNBytes(n);
+    }
+
+    void queueHandoffTest(Path root) throws Exception {
+        // Pause after the offline list has been claimed but before packaging starts.
+        // A second and third watch must be able to connect while that worker is busy.
+        Path dir=Files.createDirectory(root.resolve("重连文件夹"));
+        Files.writeString(dir.resolve("note.txt"),"queued before reconnect");
+        server.request("send "+dir);
+        queueText("离线消息");
+        server.request("pausePreparation");
+        try(Wire first=watchPhone()) {
+            check(server.request("awaitPreparation").equals("OK"),"preparation did not start");
+            try(Wire second=watchPhone(); Wire current=watchPhone()) {
+                queueText("重连后新增");
+                server.request("resumePreparation");
+                check(current.in.readUnsignedByte()==Wire.FILE,"staged ZIP must precede new sends");
+                current.readBatch();
+                Receiver zip=new Receiver();
+                check(current.receive(zip,progress).equals("重连文件夹.zip") && zip.committed,"staged ZIP lost");
+                check(server.request("sent").equals(dir.toString()),"wrong folder completion");
+                expectText(current,"离线消息");
+                expectText(current,"重连后新增");
+
+                queueText("未确认");
+                queueText("排队中");
+                check(current.in.readUnsignedByte()==Wire.TEXT,"missing unacked text");
+                check("未确认".equals(new String(current.in.readNBytes(current.in.readInt()),UTF_8)),"wrong head");
+                try(Wire fresh=watchPhone()) {
+                    queueText("新连接");
+                    expectText(fresh,"未确认");
+                    expectText(fresh,"排队中");
+                    expectText(fresh,"新连接");
+                    check(server.request("pending").equals("0"),"stuck after rapid reconnect");
+                }
+            }
+        } finally {
+            server.request("resumePreparation");
+        }
+        System.out.println("MAC RAPID RECONNECT AND STAGED ZIP PASSED");
+    }
+
+    void rejectionIsolationTest(Path root) throws Exception {
+        Path a=Files.writeString(root.resolve("refused.txt"),"a");
+        Path b=Files.writeString(root.resolve("same-batch.txt"),"b");
+        Path c=Files.writeString(root.resolve("independent.txt"),"c");
+        try(Wire old=watchPhone()) {
+            server.request("send "+a+"\t"+b);
+            readWithoutAck(old,a,1,2);
+            server.request("send "+c);
+            queueText("拒收后的独立消息");
+            // Lose the connection before the ACK, leaving adjacent file batches.
+        }
+        for(int i=0;i<100 && !server.request("pending").equals("4");i++) Thread.sleep(30);
+        check(server.request("pending").equals("4"),"disconnect lost queued items");
+        try(Wire w=watchPhone()) {
+            readWithoutAck(w,a,1,2);
+            w.reply(Wire.ERROR);
+            String failed=server.request("failedBatch");
+            check(failed.equals(token.substring(0,16)+"|"+a+"\t"+b),"wrong rejected batch: "+failed);
+        }
+        try(Wire fresh=watchPhone()) {
+            queueText("拒收后新增");
+            check(fresh.in.readUnsignedByte()==Wire.FILE,"independent file missing");
+            check(fresh.readBatch().count==1,"independent batch merged");
+            Receiver sink=new Receiver();
+            check(fresh.receive(sink,progress).equals(c.getFileName().toString()),"replayed rejected file");
+            sink.verify(c);
+            check(server.request("sent").equals(c.toString()),"independent file completion");
+            expectText(fresh,"拒收后的独立消息");
+            expectText(fresh,"拒收后新增");
+            check(server.request("pending").equals("0"),"queue stuck after rejection");
+        }
+        System.out.println("MAC REJECTION ISOLATION PASSED");
+    }
+
     void multiDeviceTest(TestServer h,Path root,Path folder) throws Exception {
         // Multi-device whitelist: add second phone, verify per-device retry isolation, revoke in-flight upload
         String firstId=token.substring(0,16);
@@ -311,6 +409,7 @@ public final class Integration {
             denied(this::pair);
             denied(()->Wire.connect(IP,pin,Wire.UPLOAD,Wire.random(32)));
             denied(()->Wire.connect(IP,Wire.random(32),Wire.UPLOAD,token));
+            queueHandoffTest(root);
         }
         try(TestServer h=new TestServer(config,folder)) {
             server=h;
@@ -334,6 +433,7 @@ public final class Integration {
             Thread.sleep(250);
             try(var files=Files.list(folder)) { check(files.count()==3,"partial file cleanup"); }
             offlineQueueTest(h,root);
+            rejectionIsolationTest(root);
             batchTest(h,folder);
             textAndFolderTest(h,root);
             multiDeviceTest(h,root,folder);

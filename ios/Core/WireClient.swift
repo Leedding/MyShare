@@ -32,6 +32,26 @@ enum WireProtocol {
     static let text: UInt8 = 13
     static let block = 65536
     static let maxTextBytes = 1_048_576
+    static let minFreeSpaceBytes: Int64 = 1_073_741_824 // 1 GiB
+
+    static func hasEnoughSpace(availableBytes: Int64, requiredBytes: Int64,
+                               reserveBytes: Int64 = minFreeSpaceBytes) -> Bool {
+        guard availableBytes >= reserveBytes else { return false }
+        let needed = max(Int64(0), requiredBytes)
+        return (availableBytes - reserveBytes) >= needed
+    }
+
+    static func availableSpace(at folder: URL) -> Int64? {
+        if let vals = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let vals = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let regular = vals.volumeAvailableCapacity {
+            return Int64(regular)
+        }
+        return nil
+    }
 
     static func hex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
         bytes.map { String(format: "%02X", $0) }.joined()
@@ -176,7 +196,7 @@ protocol WireProgressDelegate: AnyObject {
 final class WireClient {
     let connection: NWConnection
     let pin: String
-    let mode: UInt8
+    var mode: UInt8
     var timeout: Int = 15
     private var buffered = Data()
     private let ioQueue = DispatchQueue(label: "cn.myshare.ios.wire", qos: .userInitiated)
@@ -187,6 +207,10 @@ final class WireClient {
         self.connection = connection
         self.pin = pin
         self.mode = mode
+    }
+
+    static func accepted(_ connection: NWConnection, pin: String) -> WireClient {
+        WireClient(connection: connection, pin: pin, mode: 0)
     }
 
     static func connect(host: String, port: UInt16 = WireProtocol.port,
@@ -283,7 +307,7 @@ final class WireClient {
             if answer == WireProtocol.denied {
                 client.close()
                 if mode == WireProtocol.pair {
-                    throw ClientError("请先在 Mac 上点击「开始配对」或「添加设备」")
+                    throw ClientError("请先在对方设备上点击「允许配对」或「添加设备」")
                 }
                 throw ClientError("未获授权，请检查两端配对状态")
             }
@@ -386,12 +410,32 @@ final class WireClient {
     func check() throws {
         let result: UInt8 = try readNumber()
         if result == WireProtocol.ok { return }
-        if result == WireProtocol.denied { throw ClientError("未获授权，请检查两端配对状态") }
-        throw ClientError("对方未能保存文件，请检查空间和目录权限")
+        if result == WireProtocol.denied { throw ClientError("未获授权，请检查两端配对状态", isNetworkDrop: false) }
+        throw ClientError("对方未能保存文件，请检查可用空间（需保留 1 GB 以上）和目录权限", isNetworkDrop: false)
+    }
+
+    private func probeEarlyRejection() -> ClientError? {
+        if let first = buffered.first {
+            if first == WireProtocol.denied { return ClientError("未获授权，请检查两端配对状态", isNetworkDrop: false) }
+            if first == WireProtocol.error { return ClientError("对方未能保存文件，请检查可用空间（需保留 1 GB 以上）和目录权限", isNetworkDrop: false) }
+            return nil
+        }
+        let gate = DispatchSemaphore(value: 0)
+        var byte: UInt8?
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { data, _, _, _ in
+            if let data, let first = data.first { byte = first }
+            gate.signal()
+        }
+        guard gate.wait(timeout: .now() + .milliseconds(250)) == .success, let code = byte else {
+            return nil
+        }
+        if code == WireProtocol.denied { return ClientError("未获授权，请检查两端配对状态", isNetworkDrop: false) }
+        if code == WireProtocol.error { return ClientError("对方未能保存文件，请检查可用空间（需保留 1 GB 以上）和目录权限", isNetworkDrop: false) }
+        return nil
     }
 
     func readBatch() throws -> WireBatch {
-        if mode == WireProtocol.watchBatch || mode == WireProtocol.watchV2 {
+        if mode == WireProtocol.watchBatch || mode == WireProtocol.watchV2 || mode == WireProtocol.uploadBatch {
             return try WireBatch.read(from: self)
         }
         return .single
@@ -429,7 +473,7 @@ final class WireClient {
 
         let name = WireProtocol.safeName(displayName ?? url.lastPathComponent)
         var frame = Data([WireProtocol.file])
-        if mode == WireProtocol.uploadBatch {
+        if mode == WireProtocol.uploadBatch || mode == WireProtocol.watchBatch || mode == WireProtocol.watchV2 {
             batch.write(to: &frame)
         }
         frame += try WireProtocol.encodeUTF(name)
@@ -437,28 +481,44 @@ final class WireClient {
         progress?.started(name: name, size: total)
 
         var done: Int64 = 0
-        while let chunk = try input.read(upToCount: WireProtocol.block), !chunk.isEmpty {
-            frame.appendBE(UInt32(chunk.count))
-            frame += chunk
+        do {
+            while let chunk = try input.read(upToCount: WireProtocol.block), !chunk.isEmpty {
+                frame.appendBE(UInt32(chunk.count))
+                frame += chunk
+                try send(frame)
+                frame.removeAll(keepingCapacity: true)
+                done += Int64(chunk.count)
+                progress?.update(bytes: done, size: total)
+            }
+            frame.appendBE(UInt32(0))
             try send(frame)
-            frame.removeAll(keepingCapacity: true)
-            done += Int64(chunk.count)
-            progress?.update(bytes: done, size: total)
+        } catch {
+            if let rejected = probeEarlyRejection() { throw rejected }
+            throw error
         }
-        frame.appendBE(UInt32(0))
-        try send(frame)
         progress?.finishing(bytes: done, size: total)
         try check()
         return done
     }
 
-    func receiveFile(in folder: URL, progress: WireProgressDelegate?) throws -> (url: URL, name: String, bytes: Int64) {
+    func receiveFile(in folder: URL, batch: WireBatch = .single, progress: WireProgressDelegate?,
+                     authorize: (() -> Bool)? = nil,
+                     freeSpaceReserve: Int64 = WireProtocol.minFreeSpaceBytes) throws -> (url: URL, name: String, bytes: Int64) {
         let name = WireProtocol.safeName(try readUTF())
         let total: Int64 = try readNumber()
-        progress?.started(name: name, size: total)
+        let batchRemaining: Int64 = (batch.total >= 0 && batch.offset >= 0 && batch.total >= batch.offset)
+            ? (batch.total - batch.offset) : -1
+        let requiredBytes = max(batchRemaining, total)
 
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let avail = WireProtocol.availableSpace(at: folder),
+           !WireProtocol.hasEnoughSpace(availableBytes: avail, requiredBytes: requiredBytes, reserveBytes: freeSpaceReserve) {
+            try? reply(WireProtocol.error)
+            throw ClientError("本机可用存储空间不足（需预留 1 GB 以上）", isNetworkDrop: false)
+        }
+        progress?.started(name: name, size: total)
+
         let temp = folder.appendingPathComponent(".myshare-\(UUID().uuidString).part")
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
@@ -483,6 +543,10 @@ final class WireClient {
                 progress?.update(bytes: done, size: total)
             }
             guard total < 0 || total == done else { throw ClientError("文件未传完") }
+            if let authorize, !authorize() {
+                try? reply(WireProtocol.denied)
+                throw ClientError("设备已移除")
+            }
             progress?.finishing(bytes: done, size: total)
             try output.close()
 
@@ -520,12 +584,12 @@ final class WireClient {
         if let nw = error as? NWError {
             switch nw {
             case .tls:
-                return ClientError("无法验证 Mac，请检查地址和配对")
+                return ClientError("无法验证对方设备，请检查地址和配对")
             case .posix(let code):
                 if code == .ETIMEDOUT { return ClientError("连接超时，请检查两端网络", isNetworkDrop: true) }
-                return ClientError("连接中断，请检查 Mac 是否在线", isNetworkDrop: true)
+                return ClientError("连接中断，请检查对方设备是否在线", isNetworkDrop: true)
             default:
-                return ClientError("连接中断，请检查 Mac 是否在线", isNetworkDrop: true)
+                return ClientError("连接中断，请检查对方设备是否在线", isNetworkDrop: true)
             }
         }
         return ClientError(error.localizedDescription, isNetworkDrop: true)

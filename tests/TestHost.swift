@@ -5,6 +5,9 @@ import Darwin
 final class TestHost: HostEvents {
     private let started = DispatchSemaphore(value: 0)
     private let lock = NSLock()
+    private var pausePreparation = false
+    private let enteredPreparation = DispatchSemaphore(value: 0)
+    private let resumePreparation = DispatchSemaphore(value: 0)
     private var saved = [URL]()
     private var sent = [URL]()
     private var savedTexts = [String]()
@@ -14,6 +17,10 @@ final class TestHost: HostEvents {
     private var shouldAccept = false
     func ready() { started.signal() }
     func event(_ message: String, file: URL?) {
+        if message.hasPrefix("手机已上线，自动发送暂存的"), lock.withLock({ pausePreparation }) {
+            enteredPreparation.signal()
+            _ = resumePreparation.wait(timeout: .now() + 10)
+        }
         if let file {
             lock.withLock {
                 if message == "已接收" { saved.append(file) } else { sent.append(file) }
@@ -54,6 +61,12 @@ final class TestHost: HostEvents {
         while let input = readLine() {
             var answer = "OK"
             switch input {
+            case "pausePreparation": ui.lock.withLock { ui.pausePreparation = true }
+            case "awaitPreparation":
+                if ui.enteredPreparation.wait(timeout: .now() + 3) != .success { answer = "timeout" }
+            case "resumePreparation":
+                ui.lock.withLock { ui.pausePreparation = false }
+                ui.resumePreparation.signal()
             case "pair": host.setPairing(true)
             case "approve": ui.lock.withLock { ui.shouldAccept = true }
             case "code": answer = ui.lock.withLock { ui.pairedCode }

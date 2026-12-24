@@ -3,6 +3,7 @@ package cn.myshare.app;
 import android.content.*;
 import android.net.Uri;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
@@ -37,6 +38,18 @@ final class Downloads implements Wire.Sink {
 
     Uri savedUri() { return uri; }
     String savedMime() { return mimeType; }
+
+    public void checkSpace(long requiredBytes) throws IOException {
+        try {
+            File dir=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if(dir!=null && dir.exists()) {
+                long available=new StatFs(dir.getAbsolutePath()).getAvailableBytes();
+                if(!Wire.hasEnoughSpace(available,requiredBytes)) {
+                    throw new IOException("本机可用存储空间不足（需预留 1 GB 以上）");
+                }
+            }
+        } catch(IllegalArgumentException ignored) {}
+    }
 
     public OutputStream open(String name) throws IOException {
         int dot=name.lastIndexOf('.');

@@ -2,6 +2,7 @@ package cn.myshare.app;
 
 import android.content.*;
 import android.net.wifi.WifiManager;
+import cn.myshare.core.LocalIdentity;
 import cn.myshare.core.Wire;
 import org.json.*;
 import java.io.*;
@@ -27,7 +28,7 @@ final class Peer {
         }
 
         static String defaultName(String ip) {
-            return (ip==null || ip.trim().isEmpty())?"我的 Mac":"Mac ("+ip.trim()+")";
+            return (ip==null || ip.trim().isEmpty())?"我的设备":"设备 ("+ip.trim()+")";
         }
     }
 
@@ -81,7 +82,7 @@ final class Peer {
 
     static String activeName(Context c) {
         Device d=active(c);
-        return d==null?"Mac":d.name;
+        return d==null?"设备":d.name;
     }
 
     static String activePin(Context c) {
@@ -208,8 +209,16 @@ final class Peer {
     }
 
     static String discover(Context c, String pin) throws IOException {
+        String ownPin=LocalIdentity.peekPin(c.getApplicationContext().getFilesDir());
+        List<String> found=discoverCandidates(c,pin,ownPin);
+        if(found.isEmpty()) throw new IOException("没有发现对方设备，请检查局域网或输入 IP");
+        return found.get(0);
+    }
+
+    static List<String> discoverCandidates(Context c, String pin, String excludePin) throws IOException {
         WifiManager wifi = (WifiManager)c.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         WifiManager.MulticastLock lock=wifi==null?null:wifi.createMulticastLock("MyShare:discover");
+        LinkedHashSet<String> results=new LinkedHashSet<>();
         try(DatagramSocket socket=new DatagramSocket()) {
             if(lock!=null) lock.acquire();
             socket.setBroadcast(true);
@@ -226,28 +235,42 @@ final class Peer {
             for(InetAddress target:targets) try {
                 socket.send(new DatagramPacket(request,request.length,target,Wire.PORT));
             } catch(IOException ignored) {}
-            long end=android.os.SystemClock.elapsedRealtime()+1800;
+            long windowMs=pin.isEmpty()?1200:1800;
+            long end=android.os.SystemClock.elapsedRealtime()+windowMs;
             while(android.os.SystemClock.elapsedRealtime()<end) {
                 DatagramPacket p=new DatagramPacket(new byte[128],128);
-                socket.setSoTimeout(400);
-                try { socket.receive(p); } catch(SocketTimeoutException e) { continue; }
+                socket.setSoTimeout(350);
+                try { socket.receive(p); } catch(SocketTimeoutException e) {
+                    if(pin.isEmpty() && !results.isEmpty()) break;
+                    continue;
+                }
                 String s=new String(p.getData(),0,p.getLength(),UTF_8);
-                if(Wire.local(p.getAddress()) && s.startsWith(Wire.HERE+" ") &&
-                        (pin.isEmpty() || s.equals(Wire.HERE+" "+pin))) return p.getAddress().getHostAddress();
+                if(!Wire.local(p.getAddress()) || !s.startsWith(Wire.HERE+" ")) continue;
+                String replyPin=s.substring(Wire.HERE.length()+1).trim();
+                if(excludePin!=null && !excludePin.isEmpty() && excludePin.equalsIgnoreCase(replyPin)) continue;
+                if(!pin.isEmpty()) {
+                    if(pin.equalsIgnoreCase(replyPin)) {
+                        results.add(p.getAddress().getHostAddress());
+                        break;
+                    }
+                } else {
+                    results.add(p.getAddress().getHostAddress());
+                }
             }
-            throw new IOException("没有发现 Mac，请检查局域网或输入 IP");
+            if(results.isEmpty()) throw new IOException("没有发现对方设备，请检查局域网或输入 IP");
+            return new ArrayList<>(results);
         } finally { if(lock!=null && lock.isHeld()) lock.release(); }
     }
 
     static Wire connect(Context c, int mode) throws Exception {
         Device d=active(c);
-        if(d==null) throw new IOException("尚未配对 Mac");
+        if(d==null) throw new IOException("尚未配对设备");
         return connect(c,d.pin,mode);
     }
 
     static Wire connect(Context c, String pin, int mode) throws Exception {
         Device d=byPin(c,pin);
-        if(d==null) throw new IOException("目标 Mac 已不在白名单中");
+        if(d==null) throw new IOException("目标设备已不在白名单中");
         String token=d.token, host=d.ip;
         try { return Wire.connect(host,d.pin,mode,token); }
         catch(IOException first) {
@@ -260,9 +283,9 @@ final class Peer {
     }
 
     static String error(Exception e) {
-        if (e instanceof javax.net.ssl.SSLException) return "无法验证 Mac，请检查地址和配对";
+        if (e instanceof javax.net.ssl.SSLException) return "无法验证对方设备，请检查地址和配对";
         if (e instanceof SocketTimeoutException) return "连接超时，请检查两端网络";
-        if (e instanceof SocketException || e instanceof EOFException) return "连接中断，请检查 Mac 是否在线";
+        if (e instanceof SocketException || e instanceof EOFException) return "连接中断，请检查对方设备是否在线";
         if (e instanceof SecurityException) return "无权读取文件，请重新选择";
         return e.getMessage()==null?"请检查网络和文件权限":e.getMessage();
     }
