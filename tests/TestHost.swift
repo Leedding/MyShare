@@ -9,6 +9,7 @@ final class TestHost: HostEvents {
     private var sent = [URL]()
     private var savedTexts = [String]()
     private var sentTexts = [String]()
+    private var failedBatches = [String]()
     private var pairedCode = ""
     private var shouldAccept = false
     func ready() { started.signal() }
@@ -22,6 +23,11 @@ final class TestHost: HostEvents {
     func textEvent(_ message: String, text: String) {
         lock.withLock {
             if message == "已接收文本" { savedTexts.append(text) } else { sentTexts.append(text) }
+        }
+    }
+    func failedBatch(_ urls: [URL], phoneId: String) {
+        lock.withLock {
+            failedBatches.append("\(phoneId)|\(urls.map(\.path).joined(separator: "\t"))")
         }
     }
     func approval(name: String, code: String, reply: @escaping (Bool) -> Void) {
@@ -77,9 +83,25 @@ final class TestHost: HostEvents {
                 }
             case "revoke": try host.revoke()
             case "connected": answer = String(host.status.online)
+            case "pending": answer = String(host.status.pendingCount)
+            case "devices": answer = host.status.devices.map { "\($0.id):\($0.name):\($0.online):\($0.active)" }.joined(separator: ",")
+            case "clearPending": host.clearPendingQueue()
+            case "failedBatch":
+                for _ in 0..<100 {
+                    let result: String? = ui.lock.withLock {
+                        ui.failedBatches.isEmpty ? nil : ui.failedBatches.removeFirst()
+                    }
+                    if let result { answer = result; break }
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
             case "stop": host.stop(); return
             default:
-                if input.hasPrefix("send ") {
+                if input.hasPrefix("sendTo ") {
+                    let parts = input.dropFirst(7).split(separator: "\t")
+                    let targetId = String(parts[0])
+                    let files = parts.dropFirst().map { URL(fileURLWithPath: String($0)) }
+                    try host.enqueue(files, targetPhoneId: targetId)
+                } else if input.hasPrefix("send ") {
                     let files = input.dropFirst(5).split(separator: "\t").map { URL(fileURLWithPath: String($0)) }
                     try host.enqueue(files)
                 } else if input.hasPrefix("text ") {
@@ -88,6 +110,10 @@ final class TestHost: HostEvents {
                         throw ShareError("测试文本解码失败")
                     }
                     try host.sendText(text)
+                } else if input.hasPrefix("select ") {
+                    try host.selectPhone(String(input.dropFirst(7)))
+                } else if input.hasPrefix("remove ") {
+                    try host.removePhone(String(input.dropFirst(7)))
                 } else {
                     throw ShareError("未知请求")
                 }

@@ -5,6 +5,7 @@ private final class DropShelfState: ObservableObject {
     enum Feedback {
         case idle
         case sent(String)
+        case queued(String)
         case offline(String)
     }
     @Published var hovered = false
@@ -72,8 +73,9 @@ private struct DropShelfView: View {
     private var accent: Color {
         switch state.feedback {
         case .sent: return Color(nsColor: .systemGreen)
+        case .queued: return brand
         case .offline: return .orange
-        case .idle: return state.online ? brand : .orange
+        case .idle: return state.deviceName != nil ? brand : .orange
         }
     }
 
@@ -83,7 +85,7 @@ private struct DropShelfView: View {
                 Circle()
                     .fill(state.online ? Color(nsColor: .systemGreen) : Color.orange)
                     .frame(width: 7, height: 7)
-                Text(state.deviceName.map { state.online ? "发送至 \($0)" : "\($0) 未在线" } ?? "MyShare 尚未配对")
+                Text(state.deviceName.map { state.online ? "发送至 \($0)" : "\($0) 暂未在线 · 支持暂存" } ?? "MyShare 尚未配对")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -112,6 +114,17 @@ private struct DropShelfView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                    case .queued(let summary):
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 30))
+                            .foregroundStyle(brand)
+                        Text("已暂存，上线后自动发送")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(summary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     case .offline(let reason):
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 30))
@@ -126,12 +139,20 @@ private struct DropShelfView: View {
                             .scaleEffect(state.hovered ? 1.08 : 1.0)
                             .animation(.easeOut(duration: 0.14), value: state.hovered)
                         if state.hovered {
-                            Text(state.itemCount > 1 ? "松开以发送 \(state.itemCount) 个项目" : "松开立即发送")
-                                .font(.system(size: 14, weight: .semibold))
+                            if state.online {
+                                Text(state.itemCount > 1 ? "松开以发送 \(state.itemCount) 个项目" : "松开立即发送")
+                                    .font(.system(size: 14, weight: .semibold))
+                            } else if state.deviceName != nil {
+                                Text(state.itemCount > 1 ? "松开暂存 \(state.itemCount) 个项目" : "松开暂存待发")
+                                    .font(.system(size: 14, weight: .semibold))
+                            } else {
+                                Text("尚未配对手机")
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
                         } else {
                             Text("将文件或文件夹拖到这里")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("松开即发送到手机")
+                            Text(state.online ? "松开即发送到手机" : (state.deviceName != nil ? "离线先暂存，上线自动发出" : "请先配对手机"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -334,15 +355,15 @@ final class DropShelfController {
         state.online = status.online
         hideWorkItem?.cancel()
         feedbackWorkItem?.cancel()
-        let duration: TimeInterval = status.online ? 1.0 : 1.6
+        let duration: TimeInterval = status.online ? 1.0 : (status.name != nil ? 1.3 : 1.6)
         feedbackUntil = ProcessInfo.processInfo.systemUptime + duration
+        let summary = urls.count == 1 ? urls[0].lastPathComponent : "共 \(urls.count) 个项目"
         if status.online {
-            let summary = urls.count == 1 ? urls[0].lastPathComponent : "共 \(urls.count) 个项目"
             state.feedback = .sent(summary)
-        } else if status.name == nil {
-            state.feedback = .offline("请先打开 MyShare 完成手机配对")
+        } else if status.name != nil {
+            state.feedback = .queued(summary)
         } else {
-            state.feedback = .offline("手机未在线，请先在手机开启接收")
+            state.feedback = .offline("请先打开 MyShare 完成手机配对")
         }
         animationToken += 1
         panel.alphaValue = 1

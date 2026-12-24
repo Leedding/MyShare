@@ -60,6 +60,11 @@ extension Data {
     }
 }
 
+struct PeerRejectedError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
 // One worker per accepted connection. Network callbacks never run on that worker.
 final class Channel {
     let connection: NWConnection
@@ -88,7 +93,7 @@ final class Channel {
     func reply(_ byte: UInt8) throws { try send(Data([byte])) }
     func check() throws {
         let result: UInt8 = try readNumber()
-        guard result == Wire.ok else { throw ShareError("手机未确认保存，请检查空间和目录权限") }
+        guard result == Wire.ok else { throw PeerRejectedError("手机未确认保存，请检查空间和目录权限") }
     }
     func read(_ count: Int) throws -> Data {
         while buffered.count < count {
@@ -174,7 +179,7 @@ struct FileTransfer {
         try channel.check()
     }
 
-    func receive(in folder: URL) throws -> URL {
+    func receive(in folder: URL, isAuthorized: () -> Bool = { true }) throws -> URL {
         let name = safeName(try channel.string())
         let total: Int64 = try channel.readNumber()
         meter.update(name, 0, total, .moving)
@@ -190,6 +195,7 @@ struct FileTransfer {
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var done: Int64 = 0
         while true {
+            guard isAuthorized() else { throw ShareError("设备已从白名单移除") }
             let size: UInt32 = try channel.readNumber()
             if size == 0 { break }
             guard size <= Wire.block, total < 0 || done <= total - Int64(size) else {
@@ -200,12 +206,14 @@ struct FileTransfer {
             meter.update(name, done, total, .moving)
         }
         guard total < 0 || total == done else { throw ShareError("文件未传完") }
+        guard isAuthorized() else { throw ShareError("设备已从白名单移除") }
         meter.update(name, done, total, .saving)
         try output.close()
 
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         for index in 0..<10000 {
+            guard isAuthorized() else { throw ShareError("设备已从白名单移除") }
             let next = index == 0 ? name : "\(base) (\(index))" + (ext.isEmpty ? "" : "." + ext)
             let target = folder.appendingPathComponent(next)
             if link(temp.path, target.path) == 0 { return target }

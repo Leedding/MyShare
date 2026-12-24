@@ -32,16 +32,19 @@ public final class Integration {
         try { a.run(); throw new AssertionError("unexpected authorization"); }
         catch(IOException expected) { System.out.println("Rejected as expected: "+expected.getMessage()); }
     }
-    void pair() throws Exception {
+    String pairDevice(String deviceName) throws Exception {
         try(Wire w=Wire.connect(IP,null,Wire.PAIR,null)) {
             pin=w.pin;
-            w.out.writeUTF("测试手机"); w.out.flush();
+            w.out.writeUTF(deviceName); w.out.flush();
             String code=Wire.code(pin,w.in.readUTF());
             w.reply(Wire.OK);
             w.check();
             check(code.equals(server.request("code")),"pair verification codes");
-            token=w.in.readUTF();
+            return w.in.readUTF();
         }
+    }
+    void pair() throws Exception {
+        token=pairDevice("测试手机");
     }
     void upload(String name,byte[] data,long length) throws Exception {
         try(Wire w=Wire.connect(IP,pin,Wire.UPLOAD,token)) {
@@ -135,6 +138,164 @@ public final class Integration {
         }
         System.out.println("TEXT TRANSFER AND FOLDER ZIP PASSED");
     }
+    void offlineQueueTest(TestServer h,Path root) throws Exception {
+        // Offline pending queue + auto-resume when phone reconnects
+        check(h.request("connected").equals("false"),"expected offline before staging");
+        Path stagedFile=root.resolve("离线暂存.txt");
+        Files.writeString(stagedFile,"offline queued payload",UTF_8);
+        String stagedText="离线暂存文本消息";
+        h.request("send "+stagedFile);
+        h.request("text "+Base64.getEncoder().encodeToString(stagedText.getBytes(UTF_8)));
+        check(h.request("pending").equals("2"),"pending count should be 2");
+        try(Wire w=Wire.connect(IP,pin,Wire.WATCH_V2,token)) {
+            check(w.in.readUnsignedByte()==Wire.FILE,"staged file marker");
+            Wire.Batch b=w.readBatch();
+            check(b.index==1 && b.count==1,"staged file batch");
+            Receiver sink=new Receiver();
+            String fname=w.receive(sink,progress);
+            check(fname.equals("离线暂存.txt"),"staged file name");
+            sink.verify(stagedFile);
+            check(h.request("sent").equals(stagedFile.toString()),"staged file sent event");
+            check(w.in.readUnsignedByte()==Wire.TEXT,"staged text marker");
+            check(stagedText.equals(w.receiveText()),"staged text content");
+            String sentB64=h.request("sentText");
+            check(stagedText.equals(new String(Base64.getDecoder().decode(sentB64),UTF_8)),"staged text echo");
+            check(h.request("pending").equals("0"),"pending count drained");
+            w.timeout(200);
+        }
+        // Offline pending queue + auto-resume after sudden disconnect (250ms broken pipe race)
+        Path pipeFile=root.resolve("断网续发.txt");
+        Files.writeString(pipeFile,"auto-requeue after sudden disconnect",UTF_8);
+        String pipeText="断网续发文本";
+        Wire dropped=Wire.connect(IP,pin,Wire.WATCH_V2,token);
+        dropped.close();
+        Thread.sleep(250);
+        h.request("send "+pipeFile);
+        h.request("text "+Base64.getEncoder().encodeToString(pipeText.getBytes(UTF_8)));
+        boolean requeued=false;
+        for(int attempt=0;attempt<50;attempt++) {
+            if(h.request("connected").equals("false") && h.request("pending").equals("2")) {
+                requeued=true;
+                break;
+            }
+            Thread.sleep(50);
+        }
+        check(requeued,"sudden disconnect should transition offline and requeue both items");
+        try(Wire w=Wire.connect(IP,pin,Wire.WATCH_V2,token)) {
+            check(w.in.readUnsignedByte()==Wire.FILE,"requeued file marker");
+            Wire.Batch b=w.readBatch();
+            check(b.index==1 && b.count==1,"requeued file batch");
+            Receiver sink=new Receiver();
+            String fname=w.receive(sink,progress);
+            check(fname.equals("断网续发.txt"),"requeued file name");
+            sink.verify(pipeFile);
+            check(h.request("sent").equals(pipeFile.toString()),"requeued file sent event");
+            check(w.in.readUnsignedByte()==Wire.TEXT,"requeued text marker");
+            check(pipeText.equals(w.receiveText()),"requeued text content");
+            String sentB64=h.request("sentText");
+            check(pipeText.equals(new String(Base64.getDecoder().decode(sentB64),UTF_8)),"requeued text echo");
+            check(h.request("pending").equals("0"),"requeued pending drained");
+            w.timeout(200);
+        }
+        System.out.println("OFFLINE QUEUE AND AUTO-RESUME PASSED");
+    }
+    void multiDeviceTest(TestServer h,Path root,Path folder) throws Exception {
+        // Multi-device whitelist: add second phone, verify per-device retry isolation, revoke in-flight upload
+        String firstId=token.substring(0,16);
+        h.request("pair");
+        h.request("approve");
+        String token2=pairDevice("备用手机");
+        String secondId=token2.substring(0,16);
+        check(h.request("name").equals("备用手机"),"new device becomes active");
+        String devices=h.request("devices");
+        check(devices.contains(firstId+":测试手机") && devices.contains(secondId+":备用手机"),"both devices in whitelist: "+devices);
+
+        // Both phones can upload independently
+        try(Wire w=Wire.connect(IP,pin,Wire.UPLOAD,token2)) {
+            w.send("from-phone2.txt",3,new ByteArrayInputStream(new byte[]{4,5,6}),progress);
+        }
+        check(Arrays.equals(new byte[]{4,5,6},Files.readAllBytes(folder.resolve("from-phone2.txt"))),"phone2 upload");
+
+        // Switch active to Phone 1; simulate Phone 1 rejecting a save -> failedBatch tagged with firstId.
+        // Switching active to Phone 2 and retrying with targetPhoneId=firstId must NOT deliver to Phone 2!
+        h.request("select "+firstId);
+        Path retryFile=root.resolve("定向重试.txt");
+        Files.writeString(retryFile,"retry strictly to phone 1",UTF_8);
+        try(Wire w1=Wire.connect(IP,pin,Wire.WATCH_V2,token);
+            Wire w2=Wire.connect(IP,pin,Wire.WATCH_V2,token2)) {
+            h.request("send "+retryFile);
+            check(w1.in.readUnsignedByte()==Wire.FILE,"phone1 file marker");
+            w1.readBatch();
+            // Drain file frames on phone 1 and reply Wire.ERROR (disk full / peer rejected)
+            w1.in.readUTF();
+            w1.in.readLong();
+            while(true) {
+                int len=w1.in.readInt();
+                if(len==0) break;
+                w1.in.readFully(new byte[len]);
+            }
+            w1.reply(Wire.ERROR);
+            String failed=h.request("failedBatch");
+            check(failed.equals(firstId+"|"+retryFile),"failedBatch must carry target phoneId: "+failed);
+
+            // Switch active device to Phone 2, then retry explicitly targeting firstId
+            h.request("select "+secondId);
+            check(h.request("name").equals("备用手机"),"active is now phone 2");
+            h.request("sendTo "+firstId+"\t"+retryFile);
+
+            // Phone 2 must NOT receive Phone 1's retried file
+            w2.timeout(250);
+            boolean phone2GotData=false;
+            try { w2.in.readUnsignedByte(); phone2GotData=true; } catch(SocketTimeoutException expected) {}
+            check(!phone2GotData,"phone 2 must not receive phone 1's retried file");
+        }
+        // Phone 1 reconnects and receives its targeted retry
+        try(Wire w1Again=Wire.connect(IP,pin,Wire.WATCH_V2,token)) {
+            check(w1Again.in.readUnsignedByte()==Wire.FILE,"phone1 retry delivery marker");
+            w1Again.readBatch();
+            Receiver sink=new Receiver();
+            check(w1Again.receive(sink,progress).equals("定向重试.txt"),"phone1 retry file name");
+            sink.verify(retryFile);
+            check(h.request("sent").equals(retryFile.toString()),"phone1 retry sent event");
+            w1Again.timeout(200);
+        }
+
+        // Removing a whitelisted device must abort its in-flight upload and never save the file
+        byte[] inflightPayload=new byte[256*1024];
+        new Random(99).nextBytes(inflightPayload);
+        try(Wire wInflight=Wire.connect(IP,pin,Wire.UPLOAD,token2)) {
+            wInflight.out.writeByte(Wire.FILE);
+            wInflight.out.writeUTF("revoked-inflight.bin");
+            wInflight.out.writeLong(inflightPayload.length);
+            wInflight.out.writeInt(32768);
+            wInflight.out.write(inflightPayload,0,32768);
+            wInflight.out.flush();
+            Thread.sleep(150);
+
+            // Revoke phone 2 while upload is halfway through
+            h.request("remove "+secondId);
+            boolean uploadFailed=false;
+            try {
+                for(int off=32768;off<inflightPayload.length;off+=32768) {
+                    int n=Math.min(32768,inflightPayload.length-off);
+                    wInflight.out.writeInt(n);
+                    wInflight.out.write(inflightPayload,off,n);
+                }
+                wInflight.out.writeInt(0);
+                wInflight.out.flush();
+                wInflight.check();
+            } catch(IOException expected) {
+                uploadFailed=true;
+            }
+            check(uploadFailed,"in-flight upload from removed device must fail");
+        }
+        Thread.sleep(150);
+        check(!Files.exists(folder.resolve("revoked-inflight.bin")),"removed device's in-flight file must not be saved");
+
+        denied(()->Wire.connect(IP,pin,Wire.UPLOAD,token2));
+        check(h.request("name").equals("测试手机"),"first device still paired");
+        System.out.println("MULTI-DEVICE WHITELIST PASSED");
+    }
     void test() throws Exception {
         Path root=Files.createTempDirectory(Path.of(".build"),"test-").toAbsolutePath();
         Path config=root.resolve("cfg"), folder=root.resolve("mac"), phone=root.resolve("phone");
@@ -172,8 +333,10 @@ public final class Integration {
             }
             Thread.sleep(250);
             try(var files=Files.list(folder)) { check(files.count()==3,"partial file cleanup"); }
+            offlineQueueTest(h,root);
             batchTest(h,folder);
             textAndFolderTest(h,root);
+            multiDeviceTest(h,root,folder);
             try(Wire w=Wire.connect(IP,pin,Wire.WATCH,token)) {
                 Path source=folder.resolve(name);
                 h.request("send "+source+"\t"+source);

@@ -20,9 +20,16 @@ func randomHex(_ count: Int) throws -> String {
     return hex(bytes)
 }
 
-struct Phone {
+struct Phone: Codable, Identifiable, Equatable {
+    let id: String
     let token: String
-    let name: String
+    var name: String
+
+    init(id: String? = nil, token: String, name: String) {
+        self.id = id ?? String(token.prefix(16))
+        self.token = token
+        self.name = name
+    }
 
     func accepts(_ candidate: String) -> Bool {
         let bytes = Array(candidate.utf8)
@@ -31,12 +38,25 @@ struct Phone {
     }
 }
 
+private struct PhoneListPayload: Codable {
+    let activeId: String?
+    let phones: [Phone]
+}
+
 // The Android app pins the exact leaf certificate and retains the original token.
 struct Credentials {
     let identity: sec_identity_t
     let pin: String
     let phoneFile: URL
-    let savedPhone: Phone?
+    let phonesFile: URL
+    let savedPhones: [Phone]
+    let savedActivePhoneId: String?
+    var savedPhone: Phone? {
+        if let active = savedActivePhoneId, let found = savedPhones.first(where: { $0.id == active }) {
+            return found
+        }
+        return savedPhones.first
+    }
     private static let password = "MyShareLocal"
 
     init(directory: URL) throws {
@@ -44,16 +64,33 @@ struct Credentials {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
         phoneFile = directory.appendingPathComponent("phone")
+        phonesFile = directory.appendingPathComponent("phones.json")
         let store = directory.appendingPathComponent("identity.p12")
-        if fm.fileExists(atPath: phoneFile.path) {
+
+        if fm.fileExists(atPath: phonesFile.path) {
+            let data = try Data(contentsOf: phonesFile)
+            let payload = try JSONDecoder().decode(PhoneListPayload.self, from: data)
+            for item in payload.phones {
+                guard item.token.utf8.count == 64, item.token.allSatisfy(\.isHexDigit), !item.name.isEmpty else {
+                    throw ShareError("无法读取配对设备列表，已保留原文件")
+                }
+            }
+            savedPhones = payload.phones
+            savedActivePhoneId = payload.activeId ?? payload.phones.first?.id
+        } else if fm.fileExists(atPath: phoneFile.path) {
             let lines = try String(contentsOf: phoneFile, encoding: .utf8).components(separatedBy: "\n")
             guard lines.count >= 2, lines[0].utf8.count == 64, lines[0].allSatisfy(\.isHexDigit),
                   !lines[1].isEmpty else { throw ShareError("无法读取原配对信息，已保留原文件") }
-            savedPhone = Phone(token: lines[0], name: lines[1])
-        } else { savedPhone = nil }
+            let legacy = Phone(token: lines[0], name: lines[1])
+            savedPhones = [legacy]
+            savedActivePhoneId = legacy.id
+        } else {
+            savedPhones = []
+            savedActivePhoneId = nil
+        }
 
         if !fm.fileExists(atPath: store.path) {
-            guard savedPhone == nil else { throw ShareError("原设备证书丢失，请恢复 identity.p12") }
+            guard savedPhones.isEmpty else { throw ShareError("原设备证书丢失，请恢复 identity.p12") }
             try Self.createStore(at: store)
         }
         let original = try Self.load(store)
@@ -107,14 +144,19 @@ struct Credentials {
         try fm.moveItem(at: result, to: url)
     }
 
-    func save(_ phone: Phone) throws {
-        let data = Data("\(phone.token)\n\(phone.name)\n".utf8)
-        try data.write(to: phoneFile, options: .withoutOverwriting)
-        do {
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: phoneFile.path)
-        } catch {
-            try? FileManager.default.removeItem(at: phoneFile)
-            throw error
+    func savePhones(_ phones: [Phone], activeId: String?) throws {
+        let fm = FileManager.default
+        if phones.isEmpty {
+            if fm.fileExists(atPath: phonesFile.path) { try fm.removeItem(at: phonesFile) }
+            if fm.fileExists(atPath: phoneFile.path) { try fm.removeItem(at: phoneFile) }
+            return
+        }
+        let payload = PhoneListPayload(activeId: activeId, phones: phones)
+        let data = try JSONEncoder().encode(payload)
+        try data.write(to: phonesFile, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: phonesFile.path)
+        if fm.fileExists(atPath: phoneFile.path) {
+            try? fm.removeItem(at: phoneFile)
         }
     }
 }

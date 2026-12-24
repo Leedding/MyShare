@@ -27,8 +27,8 @@ public final class MainActivity extends Activity {
 
     private final ArrayList<Uri> pending=new ArrayList<>();
     private String pendingText;
-    private TextView headline,hint,activity,status,change,badgeDot,badgeText,clearBtn;
-    private LinearLayout badgeBox,historyList;
+    private TextView headline,hint,activity,status,change,badgeDot,badgeText,clearBtn,pendingQueueText,devicesBtn;
+    private LinearLayout badgeBox,historyList,pendingQueueBox;
     private ProgressRow outgoing,incoming;
     private EditText address;
     private Button toggle,link;
@@ -36,8 +36,10 @@ public final class MainActivity extends Activity {
     private volatile CompletableFuture<Boolean> choice;
     private volatile boolean destroyed;
     private boolean busy;
+    private boolean historyExpanded;
     private long lastHistoryHeadId=-1;
     private int lastHistorySize=-1;
+    private boolean lastHistoryExpanded;
 
     private void loadPalette() {
         int mode=getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -75,6 +77,8 @@ public final class MainActivity extends Activity {
 
     private void syncState() {
         if(destroyed) return;
+        String notice=LinkService.consumeNotice();
+        if(notice!=null) toast(notice);
         boolean paired=Peer.paired(this);
         if(badgeBox!=null) {
             boolean on=LinkService.active, ready=LinkService.online;
@@ -87,11 +91,21 @@ public final class MainActivity extends Activity {
         }
         if(paired && toggle!=null) {
             boolean on=LinkService.active, ready=LinkService.online;
-            headline.setText(ready?"Mac 已连接":on?"正在连接 Mac":"接收已暂停");
+            String activeName=Peer.activeName(this);
+            int deviceCount=Peer.list(this).size();
+            headline.setText(ready?activeName+" 已连接":on?"正在连接 "+activeName:"接收已暂停 · "+activeName);
             hint.setText(ready?"已配对  ·  "+Peer.ip(this):
                 on?"请保持 Mac 端运行，并接入同一局域网":"开启接收后，Mac 可直接发送文件与文本");
+            if(devicesBtn!=null) {
+                devicesBtn.setText(deviceCount>1?"切换设备 ("+deviceCount+")":"多设备管理");
+            }
             toggle.setText(on?"暂停接收":"开启接收");
             change.setVisibility(ready?View.GONE:View.VISIBLE);
+            if(pendingQueueBox!=null) {
+                int pq=LinkService.pendingUploadCount(Peer.activePin(this));
+                pendingQueueBox.setVisibility(pq>0?View.VISIBLE:View.GONE);
+                if(pq>0) pendingQueueText.setText("待发队列："+pq+" 个项目（Mac 上线后自动发送）");
+            }
             TransferState sent=LinkService.sending,received=LinkService.receiving;
             outgoing.render(sent);
             incoming.render(received);
@@ -106,23 +120,44 @@ public final class MainActivity extends Activity {
         boolean empty=items.isEmpty();
         if(clearBtn!=null) clearBtn.setVisibility(empty?View.GONE:View.VISIBLE);
         if(empty) {
+            historyExpanded=false;
             historyList.setVisibility(View.GONE);
             activity.setVisibility(transferring?View.GONE:View.VISIBLE);
             activity.setText(LinkService.last.isEmpty()?"暂无传输记录":LinkService.last);
             lastHistoryHeadId=-1;
             lastHistorySize=0;
+            lastHistoryExpanded=false;
             return;
         }
         activity.setVisibility(View.GONE);
         historyList.setVisibility(View.VISIBLE);
-        if(headId==lastHistoryHeadId && items.size()==lastHistorySize) return;
+        if(items.size()<=15) historyExpanded=false;
+        if(headId==lastHistoryHeadId && items.size()==lastHistorySize && historyExpanded==lastHistoryExpanded) return;
         lastHistoryHeadId=headId;
         lastHistorySize=items.size();
+        lastHistoryExpanded=historyExpanded;
         historyList.removeAllViews();
-        int limit=Math.min(items.size(),15);
+        int limit=historyExpanded?items.size():Math.min(items.size(),15);
         for(int i=0;i<limit;i++) {
             LinkService.HistoryItem item=items.get(i);
             historyList.addView(buildHistoryRow(item));
+        }
+        if(items.size()>15) {
+            TextView expandBtn=new TextView(this);
+            expandBtn.setText(historyExpanded?"收起列表":"展开全部（还有 "+(items.size()-15)+" 条）");
+            expandBtn.setTextSize(13.5f);
+            expandBtn.setTextColor(cBlue);
+            expandBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            expandBtn.setGravity(Gravity.CENTER);
+            expandBtn.setPadding(dp(12),dp(10),dp(12),dp(10));
+            expandBtn.setBackground(ripple(dark?0xff1e2940:0xfff1f5ff,12,0));
+            LinearLayout.LayoutParams exLp=new LinearLayout.LayoutParams(-1,-2);
+            exLp.topMargin=dp(10);
+            expandBtn.setOnClickListener(v->{
+                historyExpanded=!historyExpanded;
+                renderHistory(LinkService.sending!=null || LinkService.receiving!=null);
+            });
+            historyList.addView(expandBtn,exLp);
         }
     }
 
@@ -254,7 +289,7 @@ public final class MainActivity extends Activity {
         TextView sub=new TextView(this);
         String dir=item.sending?"↑":"↓";
         String actionHint=item.isText?"点击复制":(item.uri!=null?"点击打开 · 长按分享":"已发送");
-        sub.setText(item.time+"  ·  "+dir+" "+item.meta+"  ·  "+actionHint);
+        sub.setText(item.displayTime()+"  ·  "+dir+" "+item.meta+"  ·  "+actionHint);
         sub.setTextSize(12);
         sub.setTextColor(cMuted);
         sub.setMaxLines(1);
@@ -307,6 +342,7 @@ public final class MainActivity extends Activity {
 
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        LinkService.ensureHistoryLoaded(this);
         loadPalette();
         if(saved!=null) {
             ArrayList<Uri> cached=saved.getParcelableArrayList("pending");
@@ -812,7 +848,8 @@ public final class MainActivity extends Activity {
                 return;
             }
             dialog.dismiss();
-            Peer.prefs(this).edit().putString("ip",next).apply();
+            Peer.Device current=Peer.active(this);
+            if(current!=null) Peer.updateIp(this,current.pin,next);
             stopService(new Intent(this,LinkService.class));
             start();
         });
@@ -832,7 +869,7 @@ public final class MainActivity extends Activity {
         input.requestFocus();
     }
 
-    private Dialog showPairVerificationDialog(String code,CompletableFuture<Boolean> confirm) {
+    private Dialog showPairVerificationDialog(String code,CompletableFuture<Boolean> confirm,TextView targetStatus) {
         Dialog dialog=new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
@@ -915,7 +952,7 @@ public final class MainActivity extends Activity {
         okBtn.setTextColor(Color.WHITE);
         okBtn.setOnClickListener(v->{
             confirm.complete(true);
-            status.setText("等待 Mac 同意…");
+            if(targetStatus!=null) targetStatus.setText("等待 Mac 同意…");
             dialog.dismiss();
         });
         LinearLayout.LayoutParams okLp=new LinearLayout.LayoutParams(0,dp(46),1.3f);
@@ -986,13 +1023,396 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void showDevicesDialog() {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        List<Peer.Device> devices=Peer.list(this);
+        Peer.Device current=Peer.active(this);
+
+        LinearLayout header=new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        sheet.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
+        FrameLayout iconBox=new FrameLayout(this);
+        iconBox.setBackground(round((cBlue & 0x00ffffff) | (dark?0x30000000:0x1a000000),10));
+        ImageView icon=new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file_link);
+        icon.setImageTintList(ColorStateList.valueOf(cBlue));
+        iconBox.addView(icon,new FrameLayout.LayoutParams(dp(19),dp(19),Gravity.CENTER));
+        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(36),dp(36));
+        iconLp.rightMargin=dp(11);
+        header.addView(iconBox,iconLp);
+
+        TextView title=new TextView(this);
+        title.setText("已配对的 Mac");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+
+        TextView countBadge=new TextView(this);
+        countBadge.setText(devices.size()+" 台");
+        countBadge.setTextSize(12);
+        countBadge.setTextColor(cMuted);
+        countBadge.setPadding(dp(9),dp(4),dp(9),dp(4));
+        countBadge.setBackground(round(dark?0x22ffffff:0x101849c6,10));
+        header.addView(countBadge,new LinearLayout.LayoutParams(-2,-2));
+
+        TextView sub=new TextView(this);
+        sub.setText("点选设备即可切换当前连接目标，所有设备均保留独立的证书校验。");
+        sub.setTextSize(13);
+        sub.setTextColor(cMuted);
+        sub.setLineSpacing(dp(3),1f);
+        LinearLayout.LayoutParams subLp=new LinearLayout.LayoutParams(-1,-2);
+        subLp.topMargin=dp(8);
+        sheet.addView(sub,subLp);
+
+        LinearLayout listBox=new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams listLp=new LinearLayout.LayoutParams(-1,-2);
+        listLp.topMargin=dp(12);
+        sheet.addView(listBox,listLp);
+
+        for(Peer.Device d:devices) {
+            boolean isActive=current!=null && current.pin.equals(d.pin);
+            LinearLayout row=new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12),dp(11),dp(10),dp(11));
+            int rowBg=isActive?((cBlue & 0x00ffffff) | (dark?0x2c000000:0x14000000)):(dark?0xff1e2940:0xfff7f9ff);
+            row.setBackground(ripple(rowBg,14,isActive?((cBlue & 0x00ffffff) | 0x55000000):0));
+            LinearLayout.LayoutParams rowLp=new LinearLayout.LayoutParams(-1,-2);
+            rowLp.topMargin=dp(8);
+            listBox.addView(row,rowLp);
+
+            TextView dot=new TextView(this);
+            dot.setBackground(round(isActive?cBlue:cMuted,5));
+            LinearLayout.LayoutParams dotLp=new LinearLayout.LayoutParams(dp(9),dp(9));
+            dotLp.rightMargin=dp(10);
+            row.addView(dot,dotLp);
+
+            LinearLayout info=new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            row.addView(info,new LinearLayout.LayoutParams(0,-2,1f));
+
+            TextView nameTv=new TextView(this);
+            nameTv.setText(d.name+(isActive?"  ·  当前":""));
+            nameTv.setTextSize(14.5f);
+            nameTv.setTextColor(isActive?cBlue:cInk);
+            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+            nameTv.setMaxLines(1);
+            nameTv.setEllipsize(TextUtils.TruncateAt.END);
+            info.addView(nameTv);
+
+            TextView ipTv=new TextView(this);
+            ipTv.setText(d.ip.isEmpty()?"自动发现":d.ip);
+            ipTv.setTextSize(12);
+            ipTv.setTypeface(Typeface.MONOSPACE);
+            ipTv.setTextColor(cMuted);
+            info.addView(ipTv);
+
+            TextView renameBtn=new TextView(this);
+            renameBtn.setText("改名");
+            renameBtn.setTextSize(12.5f);
+            renameBtn.setTextColor(cBlue);
+            renameBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            renameBtn.setPadding(dp(9),dp(6),dp(9),dp(6));
+            renameBtn.setOnClickListener(v->{
+                dialog.dismiss();
+                showRenameDeviceDialog(d);
+            });
+            row.addView(renameBtn);
+
+            TextView delBtn=new TextView(this);
+            delBtn.setText("移除");
+            delBtn.setTextSize(12.5f);
+            delBtn.setTextColor(cDanger);
+            delBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            delBtn.setPadding(dp(7),dp(6),dp(4),dp(6));
+            delBtn.setOnClickListener(v->{
+                dialog.dismiss();
+                showConfirmDialog(
+                    R.drawable.ic_action_clear,
+                    "移除「"+d.name+"」？",
+                    "将从白名单移除该 Mac，如需再次连接需重新配对。",
+                    "确认移除",
+                    true,
+                    ()->{
+                        boolean wasActive=current!=null && current.pin.equals(d.pin);
+                        LinkService.clearPendingUploads(d.pin);
+                        Peer.remove(this,d.pin);
+                        if(!Peer.paired(this)) {
+                            stopService(new Intent(this,LinkService.class));
+                            pending.clear(); pendingText=null; toggle=null; draw(); syncState();
+                        } else if(wasActive) {
+                            stopService(new Intent(this,LinkService.class));
+                            draw(); start(); syncState();
+                        } else {
+                            syncState();
+                        }
+                        toast("已移除 "+d.name);
+                    }
+                );
+            });
+            row.addView(delBtn);
+
+            row.setOnClickListener(v->{
+                if(isActive) { dialog.dismiss(); return; }
+                dialog.dismiss();
+                Peer.setActive(this,d.pin);
+                stopService(new Intent(this,LinkService.class));
+                start();
+                syncState();
+                toast("已切换到 "+d.name);
+            });
+        }
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(18);
+        sheet.addView(actions,actionsLp);
+
+        Button closeBtn=compactButton("关闭",dialog::dismiss);
+        closeBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        closeBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams closeLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        closeLp.rightMargin=dp(6);
+        actions.addView(closeBtn,closeLp);
+
+        Button addBtn=new Button(this);
+        addBtn.setText("+ 配对新 Mac");
+        addBtn.setAllCaps(false);
+        addBtn.setTextSize(15);
+        addBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        addBtn.setStateListAnimator(null);
+        addBtn.setBackground(ripple(cBlue,12,0));
+        addBtn.setTextColor(Color.WHITE);
+        addBtn.setOnClickListener(v->{
+            dialog.dismiss();
+            showAddDeviceDialog();
+        });
+        LinearLayout.LayoutParams addLp=new LinearLayout.LayoutParams(0,dp(46),1.35f);
+        addLp.leftMargin=dp(6);
+        actions.addView(addBtn,addLp);
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.94f),dp(440));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
+    private void showRenameDeviceDialog(Peer.Device device) {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        TextView title=new TextView(this);
+        title.setText("修改设备名称");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        sheet.addView(title);
+
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setText(device.name);
+        input.setHint("例如 公司 Mac、家里 Mac");
+        input.setHintTextColor(cMuted);
+        input.setTextColor(cInk);
+        input.setTextSize(15.5f);
+        input.setSelectAllOnFocus(true);
+        input.setBackground(borderedRound(cInputBg,14,cBorder));
+        input.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout.LayoutParams inputLp=new LinearLayout.LayoutParams(-1,dp(50));
+        inputLp.topMargin=dp(14);
+        sheet.addView(input,inputLp);
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(18);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",dialog::dismiss);
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button okBtn=new Button(this);
+        okBtn.setText("保存");
+        okBtn.setAllCaps(false);
+        okBtn.setTextSize(15);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setStateListAnimator(null);
+        okBtn.setBackground(ripple(cBlue,12,0));
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setOnClickListener(v->{
+            String name=input.getText().toString().trim();
+            if(name.isEmpty()) { toast("名称不能为空"); return; }
+            Peer.rename(this,device.pin,name);
+            dialog.dismiss();
+            syncState();
+            toast("已更新设备名称");
+        });
+        LinearLayout.LayoutParams okLp=new LinearLayout.LayoutParams(0,dp(46),1.25f);
+        okLp.leftMargin=dp(6);
+        actions.addView(okBtn,okLp);
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.90f),dp(400));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private void showAddDeviceDialog() {
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout outer=new FrameLayout(this);
+        outer.setPadding(dp(16),dp(16),dp(16),dp(16));
+
+        LinearLayout sheet=new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20),dp(20),dp(20),dp(18));
+        sheet.setBackground(borderedRound(cCard,22,cBorder));
+        sheet.setElevation(dark?0f:dp(6));
+        outer.addView(sheet,new FrameLayout.LayoutParams(-1,-2));
+
+        TextView title=new TextView(this);
+        title.setText("配对新 Mac");
+        title.setTextSize(17.5f);
+        title.setTextColor(cInk);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        sheet.addView(title);
+
+        TextView desc=new TextView(this);
+        desc.setText("在新 Mac 的 MyShare 点击「开始配对」或「添加新设备」，保持在同一局域网。");
+        desc.setTextSize(13.5f);
+        desc.setTextColor(cMuted);
+        desc.setLineSpacing(dp(3),1f);
+        LinearLayout.LayoutParams descLp=new LinearLayout.LayoutParams(-1,-2);
+        descLp.topMargin=dp(8);
+        sheet.addView(desc,descLp);
+
+        EditText nameInput=new EditText(this);
+        nameInput.setSingleLine(true);
+        nameInput.setHint("设备备注（选填，如 公司 Mac）");
+        nameInput.setHintTextColor(cMuted);
+        nameInput.setTextColor(cInk);
+        nameInput.setTextSize(15);
+        nameInput.setBackground(borderedRound(cInputBg,14,cBorder));
+        nameInput.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout.LayoutParams nameLp=new LinearLayout.LayoutParams(-1,dp(48));
+        nameLp.topMargin=dp(12);
+        sheet.addView(nameInput,nameLp);
+
+        EditText ipInput=new EditText(this);
+        ipInput.setSingleLine(true);
+        ipInput.setHint("留空自动查找，或输入 Mac IP");
+        ipInput.setHintTextColor(cMuted);
+        ipInput.setTextColor(cInk);
+        ipInput.setTextSize(15);
+        ipInput.setTypeface(Typeface.MONOSPACE);
+        ipInput.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        ipInput.setBackground(borderedRound(cInputBg,14,cBorder));
+        ipInput.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout.LayoutParams ipLp=new LinearLayout.LayoutParams(-1,dp(48));
+        ipLp.topMargin=dp(10);
+        sheet.addView(ipInput,ipLp);
+
+        TextView pairStatus=new TextView(this);
+        pairStatus.setTextSize(13);
+        pairStatus.setTextColor(cMuted);
+        pairStatus.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stLp=new LinearLayout.LayoutParams(-1,-2);
+        stLp.topMargin=dp(10);
+        sheet.addView(pairStatus,stLp);
+
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsLp=new LinearLayout.LayoutParams(-1,-2);
+        actionsLp.topMargin=dp(16);
+        sheet.addView(actions,actionsLp);
+
+        Button cancelBtn=compactButton("取消",dialog::dismiss);
+        cancelBtn.setBackground(ripple(dark?0xff232d42:0xffedf1fa,12,0));
+        cancelBtn.setTextColor(cMuted);
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(0,dp(46),1f);
+        cancelLp.rightMargin=dp(6);
+        actions.addView(cancelBtn,cancelLp);
+
+        Button pairBtn=new Button(this);
+        pairBtn.setText("查找并配对");
+        pairBtn.setAllCaps(false);
+        pairBtn.setTextSize(15);
+        pairBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        pairBtn.setStateListAnimator(null);
+        pairBtn.setBackground(ripple(cBlue,12,0));
+        pairBtn.setTextColor(Color.WHITE);
+        pairBtn.setOnClickListener(v->{
+            pairStatus.setVisibility(View.VISIBLE);
+            executePairing(ipInput,nameInput.getText().toString().trim(),pairBtn,pairStatus,dialog);
+        });
+        LinearLayout.LayoutParams pairLp=new LinearLayout.LayoutParams(0,dp(46),1.35f);
+        pairLp.leftMargin=dp(6);
+        actions.addView(pairBtn,pairLp);
+
+        dialog.setContentView(outer);
+        Window w=dialog.getWindow();
+        if(w!=null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=Math.min((int)(getResources().getDisplayMetrics().widthPixels*0.92f),dp(420));
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+    }
+
     private void pair() {
+        executePairing(address,"",link,status,null);
+    }
+
+    private void executePairing(EditText ipField,String customName,Button triggerBtn,TextView statusLabel,Dialog hostDialog) {
         if(busy) return;
         busy=true;
-        link.setEnabled(false);
-        link.setAlpha(0.55f);
-        String input=address.getText().toString().trim();
-        status.setText(input.isEmpty()?"正在查找附近的 Mac…":"正在连接…");
+        triggerBtn.setEnabled(false);
+        triggerBtn.setAlpha(0.55f);
+        String input=ipField.getText().toString().trim();
+        statusLabel.setText(input.isEmpty()?"正在查找附近的 Mac…":"正在连接…");
         new Thread(()->{
             try {
                 String ip=input.isEmpty()?Peer.discover(this,""):input;
@@ -1005,24 +1425,31 @@ public final class MainActivity extends Activity {
                     choice=confirm;
                     runOnUiThread(()->{
                         if(destroyed) { confirm.complete(false); return; }
-                        address.setText(ip);
-                        status.setText("请在 Mac 和手机上核对配对码");
-                        verification=showPairVerificationDialog(code,confirm);
+                        ipField.setText(ip);
+                        statusLabel.setText("请在 Mac 和手机上核对配对码");
+                        verification=showPairVerificationDialog(code,confirm,statusLabel);
                     });
                     if(!confirm.get(85,TimeUnit.SECONDS)) throw new IOException("已取消配对");
                     w.reply(Wire.OK); w.check();
                     String token=w.in.readUTF();
                     if(!token.matches("[A-F0-9]{64}")) throw new IOException("配对信息无效");
-                    if(!Peer.prefs(this).edit().putString("pin",w.pin).putString("token",token)
-                            .putString("ip",ip).putBoolean("enabled",true).commit()) throw new IOException("保存配对失败");
-                    runOnUiThread(()->{ if(!destroyed) { busy=false; draw(); start(); syncState(); } });
+                    if(!Peer.addOrUpdate(this,w.pin,token,ip,customName,true)) throw new IOException("保存配对失败");
+                    runOnUiThread(()->{
+                        if(!destroyed) {
+                            busy=false;
+                            if(hostDialog!=null) hostDialog.dismiss();
+                            stopService(new Intent(this,LinkService.class));
+                            draw(); start(); syncState();
+                            toast("已配对并连接到 "+Peer.activeName(this));
+                        }
+                    });
                 }
             } catch(Exception e) {
                 runOnUiThread(()->{
                     if(destroyed) return;
                     if(verification!=null) verification.dismiss();
-                    busy=false; link.setEnabled(true); link.setAlpha(1f);
-                    status.setText(e instanceof TimeoutException?"配对超时，请重试":Peer.error(e));
+                    busy=false; triggerBtn.setEnabled(true); triggerBtn.setAlpha(1f);
+                    statusLabel.setText(e instanceof TimeoutException?"配对超时，请重试":Peer.error(e));
                 });
             }
         },"pair").start();
@@ -1155,6 +1582,7 @@ public final class MainActivity extends Activity {
     private void draw() {
         lastHistoryHeadId=-1;
         lastHistorySize=-1;
+        lastHistoryExpanded=historyExpanded;
         ScrollView scroll=new ScrollView(this);
         scroll.setBackgroundColor(cBg);
         scroll.setClipToPadding(false);
@@ -1210,7 +1638,7 @@ public final class MainActivity extends Activity {
         LinearLayout main=card(root);
         LinearLayout inboxParent=root;
         if(!Peer.paired(this)) {
-            toggle=null; historyList=null; activity=null; clearBtn=null;
+            toggle=null; historyList=null; activity=null; clearBtn=null; pendingQueueBox=null; pendingQueueText=null; devicesBtn=null;
             label(main,"连接你的 Mac",22,cInk,true,0);
             label(main,"两台设备接入同一局域网，在 Mac 上打开 MyShare，点击「开始配对」。",14.5f,cMuted,false,8);
             address=new EditText(this);
@@ -1229,7 +1657,32 @@ public final class MainActivity extends Activity {
                 (pending.isEmpty()?"首次配对后，文件与文本将自动接收。":"配对后将发送 "+pending.size()+" 个文件");
             status=label(main,pendingHint,13.5f,cMuted,false,12);
         } else {
-            headline=label(main,"连接 Mac",22,cInk,true,0);
+            LinearLayout titleRow=new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            main.addView(titleRow,new LinearLayout.LayoutParams(-1,-2));
+
+            headline=new TextView(this);
+            headline.setText("连接 Mac");
+            headline.setTextSize(20.5f);
+            headline.setTextColor(cInk);
+            headline.setTypeface(Typeface.DEFAULT_BOLD);
+            headline.setMaxLines(1);
+            headline.setEllipsize(TextUtils.TruncateAt.END);
+            titleRow.addView(headline,new LinearLayout.LayoutParams(0,-2,1f));
+
+            devicesBtn=new TextView(this);
+            devicesBtn.setText("多设备管理");
+            devicesBtn.setTextSize(12.5f);
+            devicesBtn.setTextColor(cBlue);
+            devicesBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            devicesBtn.setPadding(dp(10),dp(6),dp(10),dp(6));
+            devicesBtn.setBackground(ripple(cSecondaryBg,10,0));
+            devicesBtn.setOnClickListener(v->showDevicesDialog());
+            LinearLayout.LayoutParams devLp=new LinearLayout.LayoutParams(-2,-2);
+            devLp.leftMargin=dp(8);
+            titleRow.addView(devicesBtn,devLp);
+
             hint=label(main,Peer.ip(this),13.5f,cMuted,false,6);
             button(main,"选择文件发到 Mac",true,this::pick);
 
@@ -1244,6 +1697,26 @@ public final class MainActivity extends Activity {
             textRow.addView(clipBtn,halfLeft);
             textRow.addView(msgBtn,halfRight);
             add(main,textRow,10,-2);
+
+            pendingQueueBox=new LinearLayout(this);
+            pendingQueueBox.setOrientation(LinearLayout.HORIZONTAL);
+            pendingQueueBox.setGravity(Gravity.CENTER_VERTICAL);
+            pendingQueueBox.setPadding(dp(12),dp(10),dp(10),dp(10));
+            pendingQueueBox.setBackground(round((cBlue & 0x00ffffff) | (dark?0x26000000:0x14000000),12));
+            pendingQueueBox.setVisibility(View.GONE);
+            pendingQueueText=new TextView(this);
+            pendingQueueText.setTextSize(12.5f);
+            pendingQueueText.setTextColor(cInk);
+            pendingQueueBox.addView(pendingQueueText,new LinearLayout.LayoutParams(0,-2,1f));
+            TextView clearPending=new TextView(this);
+            clearPending.setText("清空");
+            clearPending.setTextSize(12.5f);
+            clearPending.setTextColor(cBlue);
+            clearPending.setTypeface(Typeface.DEFAULT_BOLD);
+            clearPending.setPadding(dp(10),dp(4),dp(4),dp(4));
+            clearPending.setOnClickListener(v->LinkService.clearPendingUploads(Peer.activePin(this)));
+            pendingQueueBox.addView(clearPending,new LinearLayout.LayoutParams(-2,-2));
+            add(main,pendingQueueBox,10,-2);
 
             toggle=button(main,"开启接收",false,()->{
                 if(LinkService.active) {
@@ -1280,7 +1753,7 @@ public final class MainActivity extends Activity {
                 "仅清除当前列表记录，不会删除手机上已保存的文件。",
                 "确认清空",
                 true,
-                LinkService::clearHistory
+                ()->LinkService.clearHistory(this)
             ));
             logHeader.addView(clearBtn);
 
@@ -1295,21 +1768,34 @@ public final class MainActivity extends Activity {
         }
         button(inboxParent,"打开接收目录",false,this::openInbox);
         if(Peer.paired(this)) {
-            TextView remove=label(root,"解除配对",14.5f,cDanger,true,20);
+            int count=Peer.list(this).size();
+            TextView remove=label(root,count>1?"移除当前 Mac":"解除配对",14.5f,cDanger,true,20);
             remove.setGravity(Gravity.CENTER);
             remove.setPadding(0,dp(6),0,dp(6));
-            remove.setOnClickListener(v->showConfirmDialog(
-                R.drawable.ic_file_link,
-                "解除配对？",
-                "当前传输将中断。重新配对前，请在 Mac 端也解除配对。",
-                "确认解除",
-                true,
-                ()->{
-                    stopService(new Intent(this,LinkService.class));
-                    Peer.prefs(this).edit().clear().apply();
-                    LinkService.clearHistory(); pending.clear(); pendingText=null; toggle=null; draw(); syncState();
-                }
-            ));
+            remove.setOnClickListener(v->{
+                Peer.Device active=Peer.active(this);
+                if(active==null) return;
+                showConfirmDialog(
+                    R.drawable.ic_file_link,
+                    count>1?"移除「"+active.name+"」？":"解除配对？",
+                    "当前传输将中断。重新配对前，请在 Mac 端也移除对应设备。",
+                    "确认解除",
+                    true,
+                    ()->{
+                        stopService(new Intent(this,LinkService.class));
+                        LinkService.clearPendingUploads(active.pin);
+                        Peer.remove(this,active.pin);
+                        if(!Peer.paired(this)) {
+                            LinkService.clearHistory(this);
+                            pending.clear(); pendingText=null; toggle=null;
+                            draw(); syncState();
+                        } else {
+                            draw(); start(); syncState();
+                            toast("已切换到 "+Peer.activeName(this));
+                        }
+                    }
+                );
+            });
         }
         setContentView(scroll);
         syncState();
